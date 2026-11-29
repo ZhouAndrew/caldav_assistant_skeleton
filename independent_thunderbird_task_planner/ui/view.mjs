@@ -10,6 +10,10 @@ let serial = 0;
 let timer;
 let savedSettingsLoaded = false;
 let savedWordPressLoaded = false;
+let wordPressProbeTimer;
+let wordPressRevision = 0;
+let wordPressProbe;
+let wordPressInputScope;
 let filterLoaded = false;
 let orderTarget = "";
 let previousTarget;
@@ -135,11 +139,12 @@ function renderAgenda() {
     const task = data.tasks.find(task => task.key === segment.taskKey);
     const linked = data.events.find(event => event.taskKey === segment.taskKey &&
       event.ordinal === segment.ordinal && !event.archived && event.start === segment.start && event.end === segment.end);
-    return { ...segment, type: linked ? "计划任务 · 已提醒" : "计划任务 · 预览", open: task };
+    if (linked) return { ...segment, ...linked, type: "计划事件 · 已排程", open: linked };
+    return { ...segment, type: "计划任务 · 预览", open: task };
   });
   const stored = data.events.filter(event => !event.archived && !planned.some(row => row.taskKey === event.taskKey &&
     row.ordinal === event.ordinal && row.start === event.start && row.end === event.end))
-    .map(event => ({ ...event, type: "已排程 · 日历事件", open: event }));
+    .map(event => ({ ...event, type: "计划事件 · 已排程", open: event }));
   const rows = [...native, ...planned, ...stored].sort((a, b) =>
     Number(Boolean(b.allDay)) - Number(Boolean(a.allDay)) || a.start - b.start);
   const target = targetEvent();
@@ -211,7 +216,11 @@ function render() {
   if (page === "plan") { renderTasks(); renderAgenda(); }
   if (page === "history") renderHistory();
   if (page === "settings" && !savedSettingsLoaded) loadSettings();
-  if (page === "settings" && !savedWordPressLoaded) loadWordPress();
+  if (page === "settings") {
+    if (!savedWordPressLoaded) loadWordPress();
+    wordpressForm.elements.password.placeholder = data.wordpress.configured ? "已保存，留空保留" : "";
+    if (data.wordpress.storageError) wordPressStatus(data.wordpress.storageError, true);
+  }
 }
 async function refresh() {
   const seq = ++serial;
@@ -265,7 +274,6 @@ function loadWordPress() {
   wordpressForm.elements.enabled.checked = data.wordpress.enabled;
   wordpressForm.elements.site.value = data.wordpress.site;
   wordpressForm.elements.user.value = data.wordpress.user;
-  wordpressForm.elements.password.placeholder = data.wordpress.configured ? "已保存，留空保留" : "";
   savedWordPressLoaded = true;
 }
 
@@ -335,18 +343,85 @@ settingsForm.onsubmit = invoke(async event => {
   show("已保存计划设置");
   await refresh();
 });
-wordpressForm.onsubmit = invoke(async event => {
-  event.preventDefault();
-  const settings = Object.fromEntries(new FormData(wordpressForm));
-  settings.enabled = wordpressForm.elements.enabled.checked;
-  settings.clearPassword = wordpressForm.elements.clearPassword.checked;
-  await send("wordpress", { settings });
-  wordpressForm.elements.password.value = "";
-  wordpressForm.elements.clearPassword.checked = false;
-  savedWordPressLoaded = false;
-  show("已保存 WordPress 设置");
-  await refresh();
+function wordPressStatus(message, error = false) {
+  $("wordpressStatus").textContent = message;
+  $("wordpressStatus").classList.toggle("error", error);
+}
+function readWordPressForm() {
+  return { ...Object.fromEntries(new FormData(wordpressForm)),
+    enabled: wordpressForm.elements.enabled.checked, clearPassword: wordpressForm.elements.clearPassword.checked };
+}
+function verifyWordPress(settings) {
+  if (wordPressProbe) return wordPressProbe;
+  const revision = wordPressRevision;
+  wordPressStatus("正在验证 WordPress 凭据…");
+  wordPressProbe = send("testWordPress", { settings }).then(result => {
+    if (revision === wordPressRevision) wordPressStatus(result.status);
+    return result.status;
+  }, error => {
+    if (revision === wordPressRevision) {
+      wordPressProbe = null;
+      wordPressStatus(error.message, true);
+    }
+    throw error;
+  });
+  return wordPressProbe;
+}
+wordpressForm.addEventListener("input", event => {
+  if (!["site", "user", "password", "clearPassword"].includes(event.target.name)) return;
+  clearTimeout(wordPressProbeTimer);
+  wordPressRevision++;
+  wordPressProbe = null;
+  const settings = readWordPressForm();
+  const scope = settings.site && settings.user ? JSON.stringify([settings.site, settings.user]) : "";
+  if (event.target.name === "password") wordPressInputScope = scope;
+  if (wordPressInputScope && scope !== wordPressInputScope) {
+    wordpressForm.elements.password.value = "";
+    wordPressInputScope = "";
+    wordPressStatus("站点或用户名已更改，请重新输入对应的应用密码");
+    return;
+  }
+  wordpressForm.elements.password.disabled = settings.clearPassword;
+  if (settings.clearPassword) {
+    wordpressForm.elements.password.value = "";
+    wordPressStatus("保存后将清除密码并停用 WordPress 上传");
+    return;
+  }
+  wordPressStatus("");
+  if (settings.site && settings.user && settings.password && wordpressForm.elements.site.validity.valid) {
+    wordPressInputScope = scope;
+    wordPressProbeTimer = setTimeout(() => verifyWordPress(settings).catch(() => {}), 850);
+  }
 });
+wordpressForm.onsubmit = async event => {
+  event.preventDefault();
+  clearTimeout(wordPressProbeTimer);
+  const settings = readWordPressForm();
+  const revision = wordPressRevision;
+  const save = wordpressForm.querySelector('button[type="submit"]');
+  if (save.disabled) return;
+  save.disabled = true;
+  try {
+    const verified = !settings.clearPassword && (settings.password || settings.enabled)
+      ? await verifyWordPress(settings) : "";
+    if (revision !== wordPressRevision) return;
+    await send("wordpress", { settings });
+    if (revision !== wordPressRevision) return;
+    wordpressForm.elements.password.value = "";
+    wordpressForm.elements.password.disabled = false;
+    wordpressForm.elements.clearPassword.checked = false;
+    savedWordPressLoaded = false;
+    wordPressProbe = null;
+    wordPressInputScope = "";
+    await refresh();
+    wordPressStatus(settings.clearPassword ? "已清除密码并停用 WordPress 上传" :
+      [verified, "已保存 WordPress 设置"].filter(Boolean).join("。"));
+  } catch (error) {
+    if (revision === wordPressRevision) wordPressStatus(error.message, true);
+  } finally {
+    save.disabled = false;
+  }
+};
 $("retryWordPress").onclick = invoke(async () => {
   await send("retryWordPress");
   show("已安排重试");

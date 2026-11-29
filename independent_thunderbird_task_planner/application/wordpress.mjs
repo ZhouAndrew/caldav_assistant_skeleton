@@ -46,14 +46,35 @@ async function request(fetcher, endpoint, authorization, options) {
   return value;
 }
 
-export async function uploadArchive(archive, config, pinned, pin, fetcher = fetch) {
-  const endpoint = dailyLogEndpoint(config.site);
-  const authorization = auth(config.user, config.password);
+async function readDiary(fetcher, endpoint, authorization) {
   const diary = await request(fetcher, endpoint, authorization, { method: "GET" });
   if (!Number.isSafeInteger(diary?.post_id) || diary.post_id <= 0 ||
       !/^\d{4}-\d{2}-\d{2}$/.test(diary.date)) {
     throw new DailyLogError("WordPress 未返回有效的日记绑定", 502);
   }
+  return diary;
+}
+
+export async function testWordPress(config, fetcher = fetch) {
+  const endpoint = dailyLogEndpoint(config.site);
+  const authorization = auth(config.user, config.password);
+  try {
+    await readDiary(fetcher, endpoint, authorization);
+    return "WordPress 凭据验证通过";
+  } catch (error) {
+    if (error.status === 401) throw new DailyLogError("WordPress 拒绝了用户名或应用密码", 401);
+    if (error.status === 403) throw new DailyLogError("WordPress 拒绝访问日记接口，请检查账号权限", 403);
+    if (error.code === "launcheronos_diary_unbound") return "凭据验证通过，今天尚未绑定日记";
+    if (error.code === "launcheronos_diary_invalid_binding") return "凭据验证通过，今天的日记绑定无效";
+    if (error.status === 404) throw new DailyLogError("找不到 WordPress 日记接口，请检查站点地址和插件", 404);
+    throw error;
+  }
+}
+
+export async function uploadArchive(archive, config, pinned, pin, fetcher = fetch) {
+  const endpoint = dailyLogEndpoint(config.site);
+  const authorization = auth(config.user, config.password);
+  const diary = await readDiary(fetcher, endpoint, authorization);
   if (archive.day !== diary.date) {
     throw new DailyLogError("归档日期与 WordPress 站点当天不同，保留待处理记录", 409, "wrong_day");
   }

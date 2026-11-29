@@ -1,7 +1,7 @@
 import { assignOrder, positive } from "../generated/planner.js";
 import { baseFilter, isPlanReady, normalizeSettings, validateSettings } from "./settings.mjs";
 import { archiveElapsed, lockedSegments, reconcile, sameAlarms, scheduleFor } from "./reconcile.mjs";
-import { dailyLogEndpoint, processOutbox } from "./wordpress.mjs";
+import { dailyLogEndpoint, processOutbox, testWordPress } from "./wordpress.mjs";
 
 const api = browser.TaskPlanner;
 const store = browser.storage.local;
@@ -10,7 +10,15 @@ const persisted = await store.get(["planner", "wordpress", "outbox"]);
 const state = persisted.planner || { filter: baseFilter, firstSeen: {}, bindings: {}, history: {} };
 state.settings = normalizeSettings(state.settings);
 if (state.plan) state.plan.settings = normalizeSettings(state.plan.settings);
-const wordpress = persisted.wordpress || { enabled: false, site: "", user: "", password: "" };
+const storedWordPress = persisted.wordpress ?? {};
+let oldWordPressPassword = storedWordPress.password ?? "";
+let wordpress = { enabled: Boolean(storedWordPress.enabled), site: storedWordPress.site ?? "", user: storedWordPress.user ?? "" };
+delete storedWordPress.password;
+let wordpressLogin = null;
+let wordpressStorageError = "";
+const wordpressReady = loadWordPressLogin().catch(() => {
+  wordpressStorageError = "无法读取或迁移 Thunderbird 中的应用密码，请解锁密码管理器后重开 Thunderbird";
+}).then(() => tell({ type: "planner-changed" }));
 const delivery = { outbox: persisted.outbox || {}, history: state.history };
 let queue = Promise.resolve();
 let upload = Promise.resolve();
@@ -30,6 +38,48 @@ function run(operation) {
   queue = result.catch(() => {});
   return result;
 }
+function wordpressScope(site, user) {
+  return site && user ? user + " @ " + dailyLogEndpoint(site) : "";
+}
+
+async function commitWordPress(settings, previous, next) {
+  const changed = previous?.scope !== next?.scope || previous?.password !== next?.password;
+  if (changed) await api.setWordPressLogin(next);
+  try {
+    await store.set({ wordpress: settings });
+    const saved = (await store.get("wordpress")).wordpress;
+    if (!saved || saved.enabled !== settings.enabled || saved.site !== settings.site ||
+        saved.user !== settings.user || Object.hasOwn(saved, "password")) {
+      throw Error("WordPress 设置回读校验失败");
+    }
+  } catch (error) {
+    if (changed) await api.setWordPressLogin(previous);
+    throw error;
+  }
+  wordpress = settings;
+  wordpressLogin = next;
+  wordpressStorageError = "";
+  oldWordPressPassword = "";
+}
+
+async function loadWordPressLogin() {
+  if (!wordpress.site || !wordpress.user) return;
+  wordpressLogin = await api.getWordPressLogin();
+  if (oldWordPressPassword) {
+    const scope = wordpressScope(wordpress.site, wordpress.user);
+    const next = wordpressLogin?.scope === scope ? wordpressLogin : { scope, password: oldWordPressPassword };
+    await commitWordPress(wordpress, wordpressLogin, next);
+  }
+}
+
+function wordPressDraft(prefs, savedLogin) {
+  const site = prefs.site.trim();
+  const user = prefs.user.trim();
+  const scope = wordpressScope(site, user);
+  const password = prefs.clearPassword ? "" : prefs.password || (savedLogin?.scope === scope ? savedLogin.password : "");
+  return { site, user, scope, password };
+}
+
 function flushWordPress(force = false) {
   const job = upload.then(async () => {
     for (const id of Object.keys(state.history)) {
@@ -37,7 +87,11 @@ function flushWordPress(force = false) {
       if (force && delivery.outbox[id].status !== "sent") delivery.outbox[id].nextAttempt = 0;
     }
     await saveOutbox();
-    await processOutbox({ state: delivery, config: wordpress, persist: saveOutbox, now: now() });
+    await wordpressReady;
+    if (!wordpress.enabled || wordpressStorageError) return;
+    const { site, user, scope, password } = wordPressDraft({ ...wordpress, password: "", clearPassword: false }, wordpressLogin);
+    if (!scope || !password) return;
+    await processOutbox({ state: delivery, config: { enabled: true, site, user, password }, persist: saveOutbox, now: now() });
     tell({ type: "planner-delivery-changed" });
   });
   upload = job.catch(() => {});
@@ -142,7 +196,8 @@ async function model() {
         uploadError: delivery.outbox[archive.archiveId]?.error || "" };
     }),
     wordpress: { enabled: wordpress.enabled, site: wordpress.site, user: wordpress.user,
-      configured: Boolean(wordpress.password) }, planError };
+      configured: Boolean(wordpressLogin && wordpressLogin.scope === wordpressScope(wordpress.site, wordpress.user)),
+      storageError: wordpressStorageError }, planError };
 }
 
 async function changeOrder(message) {
@@ -250,6 +305,10 @@ function scheduleManagedCheck(key) {
 
 browser.runtime.onMessage.addListener((message, sender) => {
   if (message.type !== "planner") return undefined;
+  if (message.action === "testWordPress") {
+    return wordpressReady.then(async () => ({ status: await testWordPress(wordPressDraft(message.settings, wordpressLogin)) }))
+      .catch(error => ({ error: error.message || "WordPress 凭据验证失败" }));
+  }
   return run(async () => {
     switch (message.action) {
       case "model":
@@ -293,17 +352,18 @@ browser.runtime.onMessage.addListener((message, sender) => {
         break;
       case "retryPlan": await updatePlan(true, message.restore === true); break;
       case "wordpress": {
+        await wordpressReady;
         const prefs = message.settings;
-        if (prefs.site) dailyLogEndpoint(prefs.site);
-        if (prefs.enabled && (!prefs.site || !prefs.user ||
-            (prefs.clearPassword || !(prefs.password || wordpress.password)))) {
+        const previous = await api.getWordPressLogin();
+        const { site, user, scope, password } = wordPressDraft(prefs, previous);
+        const enabled = prefs.enabled && !prefs.clearPassword;
+        if ((enabled || prefs.password) && (!scope || !password)) {
           throw Error("请填写 WordPress 站点、用户名和应用密码");
         }
-        Object.assign(wordpress, {
-          enabled: prefs.enabled, site: prefs.site, user: prefs.user,
-          password: prefs.clearPassword ? "" : prefs.password || wordpress.password,
-        });
-        await store.set({ wordpress });
+        if (!prefs.clearPassword && previous && previous.scope !== scope && !password) {
+          throw Error("站点或用户名已更改，请输入该账号的应用密码，或勾选清除已保存的密码");
+        }
+        await commitWordPress({ enabled, site, user }, previous, password ? { scope, password } : null);
         flushWordPress(true).catch(() => {});
         break;
       }

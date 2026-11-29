@@ -94,8 +94,9 @@
       <label><input name="enabled" type="checkbox"> 上传归档事件到当天绑定的日记</label>
       <label>网站地址 <input name="site" type="url" placeholder="https://example.com/"></label>
       <label>用户名 <input name="user" autocomplete="username"></label>
-      <label>应用密码 <input name="password" type="password" autocomplete="new-password"></label>
+      <label>应用密码 <input name="password" type="password" autocomplete="new-password" aria-describedby="wordpressStatus"></label>
       <label><input name="clearPassword" type="checkbox"> 清除已保存的密码</label>
+      <p id="wordpressStatus" role="status" aria-live="polite"></p>
       <div><button type="submit">保存 WordPress 设置</button> <button type="button" id="retryWordPress">重试待上传记录</button></div>
     </form>
   </section>

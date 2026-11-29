@@ -19,7 +19,11 @@ parser.add_argument("--xpi", required=True)
 parser.add_argument("--report", required=True)
 parser.add_argument("--check-alarm", action="store_true")
 parser.add_argument("--review-ui", action="store_true")
+parser.add_argument("--previous-xpi")
 args = parser.parse_args()
+wp = json.loads(os.environ.get("PLANNER_TEST_WORDPRESS", "null"))
+if wp and (wp.get("fixture") is not True or not args.previous_xpi):
+    parser.error("Use an isolated WordPress fixture and pass the previous XPI")
 ADDON = "independent-task-planner@zhouandrew.addons.thunderbird.net"
 xpi = Path(args.xpi).resolve()
 report = {"sha256": hashlib.sha256(xpi.read_bytes()).hexdigest(), "checks": {}}
@@ -115,10 +119,16 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             "calendar.registry.planner-test.calendar-main-default": True,
             "calendar.registry.planner-test.cache.enabled": True, "calendar.list.sortOrder": "planner-test",
             "calendar.timezone.local": "UTC",
+            "calendar.dialogs.new.enabled": False,
         }
         (profile / "user.js").write_text("\n".join(
             f"user_pref({json.dumps(key)}, {json.dumps(value)});" for key, value in prefs.items()))
-        env = {**os.environ, "MOZ_DISABLE_CONTENT_SANDBOX": "1", "MOZ_DISABLE_RDD_SANDBOX": "1", "TZ": "UTC"}
+        if wp:
+            subprocess.run(["certutil", "-N", "--empty-password", "-d", f"sql:{profile}"], check=True)
+            subprocess.run(["certutil", "-A", "-d", f"sql:{profile}", "-n", "WordPress fixture",
+                            "-t", "CT,,", "-i", os.environ["PLANNER_TEST_WORDPRESS_CA"]], check=True)
+        env = {key: value for key, value in os.environ.items() if key != "PLANNER_TEST_WORDPRESS"}
+        env.update({ "MOZ_DISABLE_CONTENT_SANDBOX": "1", "MOZ_DISABLE_RDD_SANDBOX": "1", "TZ": "UTC"})
         if not env.get("DISPLAY"):
             env["MOZ_HEADLESS"] = "1"
 
@@ -158,13 +168,15 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
               """, [js, params or []], True)
 
         report["thunderbird"] = chrome("return Services.appinfo.version;")
-        install = chrome("""const done=arguments[arguments.length-1];
+        def install_package(package):
+            installed = chrome("""const done=arguments[arguments.length-1];
           (async()=>{ const {AddonManager}=ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
           const f=Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile); f.initWithPath(arguments[0]);
           const i=await AddonManager.getInstallForFile(f); await i.install();
           const a=await AddonManager.getAddonByID(arguments[1]); done(a?.isActive || i.error);
-          })().catch(e=>done(String(e)));""", [str(xpi), ADDON], True)
-        assert install is True, install
+          })().catch(e=>done(String(e)));""", [str(package), ADDON], True)
+            assert installed is True, installed
+        install_package(Path(args.previous_xpi).resolve() if wp else xpi)
         report["checks"]["install"] = True
         chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
           w.document.getElementById("tabmail").openTab("tasks",{}); w.calSwitchToTaskMode();""")
@@ -187,6 +199,84 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             print("CONSOLE", chrome('return Services.console.getMessageArray().slice(-30).map(m=>m.message||"");'), flush=True)
             raise
         report["checks"]["nativeTasksInPlanner"] = True
+        if wp:
+            def wp_settings():
+                assert planner_dom("""d.querySelector('[data-page="settings"]').click();return true;""") is True
+                wait(lambda: planner_dom('return !d.getElementById("settings").hidden;') is True)
+
+            def fill_wp(values):
+                assert planner_dom("""const form=d.getElementById("wordpressForm");
+                  for(const [name,value] of Object.entries(arguments[0])){
+                    const input=form.elements[name];
+                    if(input.type==="checkbox") input.checked=value; else input.value=value;
+                    input.dispatchEvent(new Event("input",{bubbles:true}));
+                  }
+                  return true;""", [values]) is True
+
+            def submit_wp():
+                assert planner_dom('d.getElementById("wordpressForm").requestSubmit();return true;') is True
+
+            def wp_status(text):
+                return planner_dom('return d.getElementById("wordpressStatus")?.textContent.includes(arguments[0]);',
+                                   [text]) is True
+
+            wp_settings()
+            fill_wp({"site": wp["site"], "user": wp["user"], "password": wp["password"]})
+            submit_wp()
+            wait(lambda: planner_dom('return d.getElementById("status").textContent.includes("已保存 WordPress");') is True)
+            assert chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+              const tabs=w.document.getElementById("tabmail");
+              tabs.closeTab(tabs.currentTabInfo);return true;""") is True
+            install_package(xpi)
+            client.delete_session()
+            client = None
+            tb.terminate()
+            tb.wait(10)
+            client, tb = start()
+            wait(open_planner, 30)
+            wait(lambda: planner_dom('return d.querySelectorAll("#tasks tr[data-key]").length === 2;') is True)
+            wp_settings()
+
+            def saved_wp():
+                return planner_dom("""const input=d.getElementById("wordpressForm").elements.password;
+                  return input.value==="" && input.placeholder.includes("已保存");""") is True
+
+            def vault_matches(exists):
+                return chrome("""const done=arguments[arguments.length-1];
+                  Services.logins.searchLoginsAsync({origin:"chrome://messenger",httpRealm:"Thunderbird Task Planner · WordPress"})
+                    .then(entries=>done(arguments[1] ? entries.length===1 && entries[0].password===arguments[0]
+                                                    : entries.length===0),()=>done(false));""",
+                              [wp["password"], exists], True) is True
+
+            try:
+                wait(saved_wp, 8)
+            except RuntimeError:
+                print("WordPress migration state:", planner_dom("""return {
+                  newForm:!!d.getElementById("wordpressStatus"),
+                  status:d.getElementById("wordpressStatus")?.textContent,
+                  hasSite:!!d.getElementById("wordpressForm").elements.site.value,
+                  hasUser:!!d.getElementById("wordpressForm").elements.user.value
+                };"""), flush=True)
+                raise
+            assert vault_matches(True)
+            report["checks"]["oldPasswordMigratedToThunderbirdLoginManager"] = True
+            fill_wp({"password": "invalid-fixture-password"})
+            try:
+                wait(lambda: wp_status("拒绝了用户名或应用密码"), 12)
+            except RuntimeError:
+                print("WordPress verification state:", planner_dom('return d.getElementById("wordpressStatus").textContent;'),
+                      flush=True)
+                raise
+            assert vault_matches(True)
+            fill_wp({"password": wp["password"]})
+            wait(lambda: wp_status("凭据验证通过"))
+            assert vault_matches(True)
+            fill_wp({"enabled": True})
+            submit_wp()
+            wait(lambda: wp_status("已保存 WordPress 设置"))
+            wait(saved_wp)
+            report["checks"]["automaticWordPressProbeRejectsAndAcceptsWithoutSaving"] = True
+            assert planner_dom("""d.querySelector('[data-page="plan"]').click();return true;""") is True
         planner_dom('d.getElementById("native").click(); return true;')
         wait(lambda: planner_dom('return d.getElementById("status").textContent.includes("已复制");'))
         report["checks"]["manualFilterSync"] = True
@@ -344,16 +434,36 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             assert planner_dom("""d.querySelector('[data-page="plan"]').click();return true;""") is True
             wait(lambda: planner_dom("""const labels=[...d.querySelectorAll("#agenda tr")].map(row=>row.cells[1]?.textContent);
               return labels.some(label=>label?.includes("日历事件")) &&
-                labels.some(label=>label?.includes("已提醒"));""") is True)
+                labels.some(label=>label?.includes("已排程")) && !labels.some(label=>label?.includes("已提醒"));""") is True)
             capture("03-tasks-and-calendar")
             report["checks"]["timelineShowsExistingAndGeneratedRows"] = True
-            report["observations"] = {"generatedRowBeforeAlarm": planner_dom("""return [...d.querySelectorAll("#agenda tr")]
-                .map(row=>row.cells[1]?.textContent).find(label=>label?.includes("已提醒"));""")}
+            def open_scheduled_beta():
+                return planner_dom("""const row=[...d.querySelectorAll("#agenda tr")].find(row=>
+                  row.cells[1]?.textContent.includes("已排程") && row.cells[2]?.textContent==="Beta");
+                  if(!row || row.tabIndex!==0) return false;
+                  row.dispatchEvent(new MouseEvent("dblclick",{bubbles:true}));
+                  return true;""") is True
+
+            def close_read_only_beta():
+                return chrome("""for (const w of Services.wm.getEnumerator(null)) {
+                  const args=w.arguments?.[0];
+                  if(w.location.href.endsWith("calendar-summary-dialog.xhtml") &&
+                     args?.mode==="view" && args.calendarEvent?.isEvent() &&
+                     args.calendarEvent?.title==="Beta" && args.calendarEvent.getProperty("X-ZHOUANDREW-PLANNER-BINDING")){
+                    w.close(); return true;
+                  }
+                } return false;""") is True
+
+            assert open_scheduled_beta()
+            wait(close_read_only_beta)
             search("Alpha")
             wait(lambda: planner_dom("""const rows=[...d.querySelectorAll("#tasks tr[data-key]")];
               return rows.length===1 && rows[0].textContent.includes("Alpha");""") is True)
             assert event_data() == original
             assert planner_dom('return !d.getElementById("applyPlanFilter").hidden;') is True
+            assert open_scheduled_beta()
+            wait(close_read_only_beta)
+            report["checks"]["generatedTimelineOpensReadOnlyCalendarEventWithTaskFilteredOut"] = True
             search("")
             wait(lambda: planner_dom('return d.querySelectorAll("#tasks tr[data-key]").length === 2;') is True)
             report["checks"]["browsingFilterDoesNotRewriteGeneratedEvents"] = True
@@ -428,6 +538,18 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         report["checks"]["archiveAvailableAfterRestart"] = True
         if args.review_ui:
             capture("04-archive-after-restart")
+        if wp:
+            wp_settings()
+            wait(saved_wp)
+            assert vault_matches(True)
+            report["checks"]["savedWordPressPasswordSurvivesRestartWithoutRefillingInput"] = True
+            fill_wp({"clearPassword": True})
+            submit_wp()
+            wait(lambda: wp_status("已清除密码并停用"))
+            assert vault_matches(False)
+            assert planner_dom("""const f=d.getElementById("wordpressForm");
+              return !f.elements.enabled.checked && !f.elements.password.placeholder;""") is True
+            report["checks"]["clearRemovesLoginAndDisablesWordPressUpload"] = True
         if args.check_alarm:
             chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
               const alarm=Cc["@mozilla.org/calendar/alarm-service;1"].getService(Ci.calIAlarmService);

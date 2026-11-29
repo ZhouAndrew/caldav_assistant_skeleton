@@ -8,7 +8,7 @@
 
 ## WordPress
 
-安装提供的 LauncherOnOS Daily Log REST 1.0.0，按它的说明绑定当天文章。用具备 diary read 和 append capability 的账号与应用密码，在插件设置填写 HTTPS 站点根地址。账户配置保存在当前 Thunderbird 扩展配置中。
+安装提供的 LauncherOnOS Daily Log REST 1.0.0，按它的说明绑定当天文章。用具备 diary read 和 append capability 的账号与应用密码，在插件设置填写 HTTPS 站点根地址。填写完整后插件自动通过 HTTPS 读取日记接口以验证凭据。应用密码保存在 Thunderbird 密码管理器中，旧版保存的密码会自动迁移。留空可保留同站点、同账号的密码，勾选清除并保存会移除密码并停用上传。
 
 上传使用 `GET /wp-json/launcheronos/v1/daily-log/today` 取得日期和文章 ID，再使用同一路径 POST。归档 ID 是稳定的幂等键，重试保留第一次读到的文章绑定。WordPress 的 API 只接受站点当天的数据。跨日归档保留为待处理，可在「历史」查看错误。WordPress 连接或权限错误由独立队列处理。
 

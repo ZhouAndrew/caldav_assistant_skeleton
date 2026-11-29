@@ -117,6 +117,18 @@
         ]
       },
       {
+        "name": "getWordPressLogin",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "setWordPressLogin",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "credential", "type": "any" }]
+      },
+      {
         "name": "setManaged",
         "type": "function",
         "async": true,

@@ -25,6 +25,34 @@ const itemReadChangeLog = {
   onResult() {},
 };
 
+// This private realm cannot be matched by a WordPress HTTP authentication prompt.
+const wordpressOrigin = "chrome://messenger";
+const wordpressRealm = "Thunderbird Task Planner · WordPress";
+
+async function wordpressLogin() {
+  const logins = await Services.logins.searchLoginsAsync({
+    origin: wordpressOrigin, httpRealm: wordpressRealm,
+  });
+  if (logins.length > 1) throw Error("Thunderbird 密码管理器中有重复的任务计划凭据");
+  return logins[0] ?? null;
+}
+
+async function saveWordPressLogin(credential) {
+  const previous = await wordpressLogin();
+  if (!credential) {
+    if (previous) await Services.logins.removeLoginAsync(previous);
+  } else {
+    const login = Cc["@mozilla.org/login-manager/loginInfo;1"].createInstance(Ci.nsILoginInfo);
+    login.init(wordpressOrigin, null, wordpressRealm, credential.scope, credential.password, "", "");
+    if (previous) await Services.logins.modifyLoginAsync(previous, login);
+    else await Services.logins.addLoginAsync(login);
+  }
+  const stored = await wordpressLogin();
+  if (credential ? stored?.username !== credential.scope || stored.password !== credential.password : stored) {
+    throw Error("Thunderbird 密码管理器回读校验失败");
+  }
+}
+
 function mainWindow() {
   const win = Services.wm.getMostRecentWindow("mail:3pane");
   if (!win) throw Error("Thunderbird 主窗口尚未就绪");
@@ -731,6 +759,11 @@ this.TaskPlanner = class extends ExtensionAPI {
         if (this.isManaged(item)) win.openEventDialogForViewing(item, null);
         else win.modifyEventWithDialog(item, false);
       },
+      getWordPressLogin: async () => {
+        const login = await wordpressLogin();
+        return login ? { scope: login.username, password: login.password } : null;
+      },
+      setWordPressLogin: saveWordPressLogin,
       setManaged: async keys => { this.managed = new Set(keys); },
       getEvent: async (ref, verify) => {
         const calendar = calendarById(ref.calendarId);
