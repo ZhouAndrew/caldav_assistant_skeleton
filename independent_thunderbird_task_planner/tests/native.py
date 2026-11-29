@@ -491,8 +491,9 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             chrome("""const {MailServices}=ChromeUtils.importESModule("resource:///modules/MailServices.sys.mjs");
               const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
               const accounts=MailServices.accounts;
-              if (!accounts.localFoldersServer) accounts.createLocalMailAccount();
-              const account=accounts.FindAccountForServer(accounts.localFoldersServer);
+              let local;
+              try { local=accounts.localFoldersServer; } catch {}
+              const account=local ? accounts.findAccountForServer(local) : accounts.createLocalMailAccount();
               const identity=accounts.createIdentity();
               identity.email="planner-test@example.invalid";
               identity.fullName="Planner test";
