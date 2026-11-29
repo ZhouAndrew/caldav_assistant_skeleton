@@ -445,6 +445,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
 
             chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
               Services.prefs.setBoolPref("calendar.paste.intoSelectedCalendar",true);
+              Services.prefs.setBoolPref("calendar.item.promptDelete",false);
               const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
               cal.view.getCompositeCalendar(w).defaultCalendar=cal.manager.getCalendarById("planner-test");""")
             fixture_path = "/planner/test/clipboard-fixture.ics"
@@ -458,10 +459,6 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
 
             def clipboard_original_deleted():
                 import urllib.error
-                try:
-                    client.switch_to_alert().accept()
-                except Exception:
-                    pass
                 try:
                     http("GET", fixture_path)
                 except urllib.error.HTTPError as error:
@@ -489,6 +486,30 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             assert pasted_path != fixture_path
             http("DELETE", pasted_path)
             report["checks"]["rowMenusCutAndPasteThroughNativeClipboardAndCalDAV"] = True
+            print("Native clipboard and conversion to task/event verified", flush=True)
+
+            chrome("""const {MailServices}=ChromeUtils.importESModule("resource:///modules/MailServices.sys.mjs");
+              const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+              const accounts=MailServices.accounts;
+              if (!accounts.localFoldersServer) accounts.createLocalMailAccount();
+              const account=accounts.FindAccountForServer(accounts.localFoldersServer);
+              const identity=accounts.createIdentity();
+              identity.email="planner-test@example.invalid";
+              identity.fullName="Planner test";
+              account.addIdentity(identity);
+              cal.manager.getCalendarById("planner-test").setProperty("imip.identity.key",identity.key);""")
+            assert open_menu("#tasks tr[data-key]", "Alpha")
+            wait(lambda: menu_command("convert-message"), 10)
+
+            def close_message_draft():
+                return chrome("""const draft=Services.wm.getMostRecentWindow("msgcompose");
+                  if(draft?.document.getElementById("msgSubject")?.value!=="Alpha") return false;
+                  draft.gContentChanged=false;
+                  draft.setTimeout(()=>draft.close(),0);
+                  return true;""") is True
+
+            wait(close_message_draft, 15)
+            report["checks"]["rowMenuConvertsTaskIntoNativeUnsentMessage"] = True
         planner_dom('d.querySelector("#tasks tr[data-key]").click(); d.getElementById("openTask").click(); return true;')
 
         def editor(js):
