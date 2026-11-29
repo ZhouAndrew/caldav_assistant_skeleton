@@ -27,33 +27,3 @@ tbody tr[tabindex] { cursor: default; }
 [hidden] { display: none !important; }
 
 #tasks input:disabled { pointer-events: none; }
-#rowMenu {
-  position: fixed;
-  inset: auto;
-  margin: 0;
-  padding: .25rem;
-  min-inline-size: 10rem;
-  max-inline-size: calc(100vw - .5rem);
-  max-block-size: calc(100vh - .5rem);
-  border: 1px solid color-mix(in srgb, CanvasText 32%, Canvas);
-  border-radius: .35rem;
-  background: Canvas;
-  color: CanvasText;
-  box-shadow: 0 .25rem .85rem #0004;
-}
-#rowMenu button {
-  display: block;
-  inline-size: 100%;
-  border: 0;
-  border-radius: .2rem;
-  padding: .35rem 1rem;
-  background: transparent;
-  text-align: start;
-}
-#rowMenu button:is(:hover, :focus-visible):not(:disabled) {
-  background: Highlight;
-  color: HighlightText;
-  outline: none;
-}
-#rowMenu button:disabled { color: GrayText; }
-#rowMenu hr { border: 0; border-top: 1px solid color-mix(in srgb, CanvasText 22%, Canvas); margin: .25rem; }

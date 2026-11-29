@@ -372,26 +372,39 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                 && !d.getElementById("up").disabled && d.getElementById("down").disabled;""") is True
             report["checks"]["searchIndependentFromNativeTasksAndEmptyState"] = True
             report["checks"]["keyboardSelectsTaskAndUpdatesMoveButtons"] = True
+        def native_menu(script):
+            return chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+              const menu=w.document.getElementById("task-planner-native-menu");
+              const item=id=>menu?.querySelector('[data-planner-command="'+id+'"]');
+              if(menu?.state!=="open")return false;""" + script)
+
         if args.review_ui:
+            assert planner_dom("""const row=d.querySelector("#tasks tr[data-key]");
+              row.focus();
+              row.dispatchEvent(new KeyboardEvent("keydown",{key:"F10",shiftKey:true,bubbles:true,cancelable:true}));
+              return true;""") is True
+            wait(lambda: native_menu("""const original=w.document.getElementById("task-context-menu-modify");
+              return menu.localName==="menupopup" &&
+                menu.namespaceURI==="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul" &&
+                item("open")?.getAttribute("label")===original.getAttribute("label") &&
+                !!item("open")?.getAttribute("label") && !!item("progress:25") &&
+                item("postpone:P1D").parentNode.parentNode.disabled;""") is True, 10)
+            assert native_menu("""item("progress:25").dispatchEvent(new w.Event("command",{bubbles:true}));return true;""") is True
+            wait(lambda: "PERCENT-COMPLETE:25" in http("GET", "/planner/test/planner-alpha.ics"), 15)
+            assert planner_dom("""const row=d.querySelector("#tasks tr[data-key]");
+              row.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2}));
+              return true;""") is True
+            wait(lambda: native_menu("""if(!item("progress:25").hasAttribute("checked"))return false;
+              item("progress:0").dispatchEvent(new w.Event("command",{bubbles:true}));return true;""") is True, 10)
+            wait(lambda: "PERCENT-COMPLETE:25" not in http("GET", "/planner/test/planner-alpha.ics"), 15)
+            report["checks"]["taskContextMenuUsesNativePopupLabelsAndProgressWrites"] = True
             assert planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]");
-              const menu=d.getElementById("rowMenu");
-              rows[0].focus();
-              rows[0].dispatchEvent(new KeyboardEvent("keydown",{key:"F10",shiftKey:true,bubbles:true,cancelable:true}));
-              if (!menu.matches(":popover-open") || d.activeElement.textContent!=="打开任务") return false;
-              d.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true,cancelable:true}));
-              if (d.activeElement.textContent!=="编辑排序号") return false;
-              d.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true,cancelable:true}));
-              if (menu.matches(":popover-open") || d.activeElement!==rows[0]) return false;
-              rows[1].dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,
-                button:2, clientX:innerWidth-1, clientY:innerHeight-1}));
-              const bounds=menu.getBoundingClientRect();
-              const buttons=[...menu.querySelectorAll("button")];
-              const up=buttons.find(button=>button.textContent==="上移");
-              const down=buttons.find(button=>button.textContent==="下移");
-              if (!menu.matches(":popover-open") || bounds.right>innerWidth || bounds.bottom>innerHeight ||
-                  rows[1].getAttribute("aria-selected")!=="true" || up.disabled || !down.disabled) return false;
-              up.click(); return !menu.matches(":popover-open");""") is True
-            report["checks"]["taskContextMenuSelectsRowAndSupportsKeyboard"] = True
+              rows[1].dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2}));
+              return rows[1].getAttribute("aria-selected")==="true";""") is True
+            wait(lambda: native_menu("""if(item("up").disabled || !item("down").disabled ||
+              item("up").parentNode.parentNode.getAttribute("label")!=="任务排序")return false;
+              item("up").dispatchEvent(new w.Event("command",{bubbles:true}));return true;""") is True, 10)
+            report["checks"]["taskContextMenuRetainsPlannerSortingSubmenu"] = True
         else:
             planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]"); rows[1].click();
               d.getElementById("up").click(); return true;""")
@@ -589,11 +602,9 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
               row.cells[1]?.textContent.includes("已排程") && row.cells[2]?.textContent==="Beta");
               if(!row) return false;
               row.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2}));
-              const menu=d.getElementById("rowMenu");
-              const items=[...menu.querySelectorAll("button")];
-              if (!menu.matches(":popover-open") || row.getAttribute("aria-selected")!=="true" ||
-                  items.map(item=>item.textContent).join()!=="查看只读事件,打开源任务") return false;
-              items[0].click(); return !menu.matches(":popover-open");""") is True
+              return row.getAttribute("aria-selected")==="true";""") is True
+            wait(lambda: native_menu("""if(!item("open") || !item("source") || item("delete") || item("edit"))return false;
+              item("open").dispatchEvent(new w.Event("command",{bubbles:true}));return true;""") is True, 10)
             wait(close_read_only_beta)
             report["checks"]["scheduledEventContextMenuOpensNativeReadOnlyEvent"] = True
             assert open_scheduled_beta()
@@ -784,8 +795,9 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             source_path = "/planner/test/planner-alpha.ics"
             source = http("GET", source_path)
             completed = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            source = source.replace("STATUS:NEEDS-ACTION",
-                                    f"STATUS:COMPLETED\r\nPERCENT-COMPLETE:100\r\nCOMPLETED:{completed}")
+            source = re.sub(r"(?m)^(?:STATUS|PERCENT-COMPLETE|COMPLETED):[^\r\n]*\r?\n", "", source)
+            source = source.replace("END:VTODO",
+                                    f"STATUS:COMPLETED\r\nPERCENT-COMPLETE:100\r\nCOMPLETED:{completed}\r\nEND:VTODO")
             http("PUT", source_path, source)
             refresh_calendar()
             assert planner_dom("""d.querySelector('[data-page="history"]').click();return true;""") is True

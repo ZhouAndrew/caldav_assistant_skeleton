@@ -2,7 +2,6 @@ const $ = id => document.getElementById(id);
 const settingsForm = $("settingsForm");
 const wordpressForm = $("wordpressForm");
 const statusText = $("status");
-const rowMenu = $("rowMenu");
 let data;
 let page = "plan";
 let selected = "";
@@ -18,7 +17,7 @@ let wordPressInputScope;
 let filterLoaded = false;
 let orderTarget = "";
 let previousTarget;
-let menuRow;
+let menuRequest = 0;
 
 async function send(action, values = {}) {
   const answer = await browser.runtime.sendMessage({ type: "planner", action, ...values });
@@ -49,75 +48,36 @@ function appendRow(parent, values) {
   parent.append(row);
   return row;
 }
-function closeRowMenu(restoreFocus = false) {
-  if (!menuRow) return;
-  rowMenu.hidePopover();
-  if (restoreFocus && menuRow.isConnected) menuRow.focus({ preventScroll: true });
-  menuRow = null;
-}
-function openRowMenu(row, event, label, actions) {
-  event.preventDefault();
-  closeRowMenu();
-  menuRow = row;
-  rowMenu.setAttribute("aria-label", label);
-  rowMenu.replaceChildren(...actions.map(action => {
-    if (!action) {
-      const separator = node("hr");
-      separator.setAttribute("role", "separator");
-      return separator;
-    }
-    const button = node("button", action.label);
-    button.type = "button";
-    button.tabIndex = -1;
-    button.setAttribute("role", "menuitem");
-    button.disabled = Boolean(action.disabled);
-    button.onclick = invoke(async () => {
-      closeRowMenu(true);
-      await action.run();
+function bindRowMenu(row, target) {
+  const open = invoke(async event => {
+    event.preventDefault();
+    const request = ++menuRequest;
+    const keyboard = event.type === "keydown" || (!event.screenX && !event.screenY);
+    const rect = row.getBoundingClientRect();
+    const x = keyboard ? window.mozInnerScreenX + rect.left : event.screenX;
+    const y = keyboard ? window.mozInnerScreenY + rect.bottom : event.screenY;
+    row.focus({ preventScroll: true });
+    const { identity, source, order } = target();
+    const { command } = await send("rowMenu", {
+      identity, x: Math.round(x), y: Math.round(y), hasSource: Boolean(source), order,
     });
-    return button;
-  }));
-  rowMenu.style.left = "0px";
-  rowMenu.style.top = "0px";
-  rowMenu.showPopover();
-  const rect = row.getBoundingClientRect();
-  const { width, height } = rowMenu.getBoundingClientRect();
-  const keyboard = event.type === "keydown" || (event.clientX === 0 && event.clientY === 0);
-  const x = keyboard ? rect.left + 8 : event.clientX;
-  const y = keyboard ? rect.bottom : event.clientY;
-  rowMenu.style.left = Math.max(0, Math.min(x, innerWidth - width - 4)) + "px";
-  rowMenu.style.top = Math.max(0, Math.min(y, innerHeight - height - 4)) + "px";
-  rowMenu.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
-}
-function bindRowMenu(row, label, actions) {
-  const open = event => openRowMenu(row, event, label, actions());
+    if (request !== menuRequest) return;
+    if (row.isConnected) row.focus({ preventScroll: true });
+    if (!command) return;
+    if (command === "source") await send("openItem", { identity: source });
+    else if (command === "order") editOrder(identity);
+    else if (command === "up" || command === "down") {
+      await moveTask(identity.key, command === "up" ? -1 : 1);
+    } else {
+      await send("rowMenuCommand", { identity, command });
+      await refresh();
+    }
+  });
   row.oncontextmenu = open;
   row.addEventListener("keydown", event => {
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) open(event);
   });
 }
-rowMenu.addEventListener("keydown", event => {
-  if (event.key === "Escape" || event.key === "Tab") {
-    if (event.key === "Escape") event.preventDefault();
-    closeRowMenu(true);
-    return;
-  }
-  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-  event.preventDefault();
-  const items = [...rowMenu.querySelectorAll("button:not(:disabled)")];
-  const current = items.indexOf(document.activeElement);
-  const step = event.key === "ArrowDown" ? 1 : -1;
-  const index = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
-    (current + step + items.length) % items.length;
-  items[index]?.focus({ preventScroll: true });
-});
-document.addEventListener("pointerdown", event => {
-  if (menuRow && !rowMenu.contains(event.target)) closeRowMenu();
-});
-window.addEventListener("blur", () => closeRowMenu());
-document.addEventListener("scroll", event => {
-  if (event.target !== rowMenu) closeRowMenu();
-}, true);
 
 function format(seconds) {
   return seconds === null ? "—" :
@@ -165,7 +125,6 @@ function select(task, focus = false) {
 }
 function renderTasks() {
   const body = $("tasks");
-  if (menuRow && body.contains(menuRow)) closeRowMenu(true);
   const focused = body.contains(document.activeElement) ? selected : "";
   body.replaceChildren();
   for (const task of taskRows()) {
@@ -181,15 +140,9 @@ function renderTasks() {
     row.tabIndex = 0;
     row.setAttribute("aria-selected", String(task.key === selected));
     row.onclick = () => select(task);
-    bindRowMenu(row, "任务操作", () => {
+    bindRowMenu(row, () => {
       select(task);
-      return [
-        { label: "打开任务", run: () => send("openItem", { identity: task }) },
-        null,
-        { label: "编辑排序号", disabled: task.readOnly, run: () => editOrder(task) },
-        { label: "上移", disabled: $("up").disabled, run: () => moveTask(task.key, -1) },
-        { label: "下移", disabled: $("down").disabled, run: () => moveTask(task.key, 1) },
-      ];
+      return { identity: task, order: { edit: !$("orderEdit").disabled, up: !$("up").disabled, down: !$("down").disabled } };
     });
     row.ondblclick = invoke(() => send("openItem", { identity: task }));
     row.cells[0].ondblclick = event => {
@@ -216,7 +169,6 @@ function renderTasks() {
 
 function renderAgenda() {
   const body = $("agenda");
-  if (menuRow && body.contains(menuRow)) closeRowMenu();
   body.replaceChildren();
   const native = data.existing.map(event => ({ ...event, type: "日历事件", open: event }));
   const planned = data.planned.segments.map(segment => {
@@ -247,13 +199,9 @@ function renderAgenda() {
       const open = () => send("openItem", { identity: event.open });
       row.ondblclick = invoke(open);
       row.onkeydown = invoke(e => e.key === "Enter" && open());
-      bindRowMenu(row, "时间表操作", () => {
+      bindRowMenu(row, () => {
         for (const item of body.rows) item.setAttribute("aria-selected", String(item === row));
-        const actions = [{ label: event.preview ? "打开任务" : event.owner ? "查看只读事件" : "打开事件", run: open }];
-        if (event.taskRef) actions.push({
-          label: "打开源任务", run: () => send("openItem", { identity: event.taskRef }),
-        });
-        return actions;
+        return { identity: event.open, source: event.taskRef };
       });
     }
     if (target && target === event.key) {
@@ -271,7 +219,6 @@ function targetEvent() {
   try { return decodeURIComponent(location.hash.slice(1)); } catch { return ""; }
 }
 function activatePage(name) {
-  closeRowMenu();
   page = name;
   for (const item of document.querySelectorAll("nav button")) {
     $(item.dataset.page).hidden = item.dataset.page !== name;

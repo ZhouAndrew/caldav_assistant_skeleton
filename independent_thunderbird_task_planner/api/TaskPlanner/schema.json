@@ -122,6 +122,24 @@
         ]
       },
       {
+        "name": "rowMenu",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "item", "type": "object", "additionalProperties": { "type": "any" } },
+          { "name": "options", "type": "object", "additionalProperties": { "type": "any" } }
+        ]
+      },
+      {
+        "name": "rowMenuCommand",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "item", "type": "object", "additionalProperties": { "type": "any" } },
+          { "name": "command", "type": "string" }
+        ]
+      },
+      {
         "name": "openItem",
         "type": "function",
         "async": true,

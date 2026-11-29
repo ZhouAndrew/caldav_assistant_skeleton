@@ -694,6 +694,171 @@ function installEditor(win, owner) {
   win.addEventListener("unload", cleanup, { once: true });
 }
 
+const progressChoices = [0, 25, 50, 75, 100];
+const priorityChoices = [[0, "none"], [9, "low"], [5, "normal"], [1, "high"]];
+const postponeChoices = [["PT1H", "1hour"], ["P1D", "1day"], ["P1W", "1week"]];
+const rowPopups = new WeakMap();
+
+function mayEdit(item) {
+  return cal.acl.isCalendarWritable(item.calendar) && cal.acl.userCanModifyItem(item) &&
+    !(item.calendar.supportsScheduling && item.calendar.getSchedulingSupport().isInvitation(item));
+}
+
+async function openRowPopup(win, item, options, managed) {
+  const doc = win.document;
+  rowPopups.get(win)?.(null);
+  const popup = doc.createXULElement("menupopup");
+  popup.id = "task-planner-native-menu";
+  popup.className = "no-icon-menupopup";
+  const translations = [];
+  let resolve;
+  const finished = new Promise(done => { resolve = done; });
+  const cleanup = result => {
+    if (rowPopups.get(win) !== cleanup) return;
+    rowPopups.delete(win);
+    win.removeEventListener("unload", unload);
+    popup.remove();
+    resolve(result);
+  };
+  const unload = () => cleanup(null);
+  const separator = () => popup.append(doc.createXULElement("menuseparator"));
+  const add = (parent, command, label, { l10n = true, disabled = false, checked } = {}) => {
+    const row = doc.createXULElement(command ? "menuitem" : "menu");
+    if (l10n) {
+      row.setAttribute("data-l10n-id", label);
+      translations.push(row);
+    } else {
+      row.setAttribute("label", label);
+    }
+    if (disabled) row.setAttribute("disabled", "true");
+    if (checked !== undefined) {
+      row.setAttribute("type", "checkbox");
+      row.setAttribute("autocheck", "false");
+      if (checked) row.setAttribute("checked", "true");
+    }
+    if (command) {
+      row.dataset.plannerCommand = command;
+      row.addEventListener("command", () => cleanup(command), { once: true });
+    }
+    parent.append(row);
+    return row;
+  };
+  const submenu = (label, settings) => {
+    const menu = add(popup, null, label, settings);
+    const list = doc.createXULElement("menupopup");
+    list.className = "no-icon-menupopup";
+    menu.append(list);
+    return list;
+  };
+
+  const task = item.isTodo();
+  const editable = !managed && mayEdit(item);
+  add(popup, "open", task ? "calendar-context-open-task" : "calendar-context-open-event");
+  if (managed) {
+    if (options.hasSource) add(popup, "source", "打开源任务", { l10n: false });
+  } else {
+    if (!task) add(popup, "edit", "calendar-item-context-menu-modify-menuitem", { disabled: !editable });
+    separator();
+    add(popup, "copy", "calendar-context-copy");
+    if (task) {
+      separator();
+      add(popup, "toggle", "calendar-task-mark-completed", { disabled: !editable, checked: item.isCompleted });
+      const progress = submenu("calendar-context-progress", { disabled: !editable });
+      for (const percent of progressChoices) {
+        add(progress, "progress:" + percent, "calendar-progress-level-" + percent, { checked: item.percentComplete === percent });
+      }
+      const priority = submenu("calendar-task-change-priority", { disabled: !editable });
+      for (const [value, label] of priorityChoices) {
+        add(priority, "priority:" + value, "calendar-priority-" + label, { checked: item.priority === value });
+      }
+      const postpone = submenu("calendar-context-postpone", { disabled: !editable || !(item.entryDate || item.dueDate) });
+      for (const [duration, label] of postponeChoices) {
+        add(postpone, "postpone:" + duration, "calendar-context-postpone-" + label);
+      }
+    }
+    separator();
+    add(popup, "delete", task ? "calendar-context-delete-task" : "calendar-context-delete-event", {
+      disabled: !editable || !cal.acl.userCanDeleteItemsFromCalendar(item.calendar),
+    });
+    if (task && options.order) {
+      separator();
+      const order = submenu("任务排序", { l10n: false, disabled: !editable });
+      for (const [key, label, command] of [["edit", "编辑排序号", "order"], ["up", "上移", "up"], ["down", "下移", "down"]]) {
+        add(order, command, label, { l10n: false, disabled: !options.order[key] });
+      }
+    }
+  }
+  rowPopups.set(win, cleanup);
+  win.addEventListener("unload", unload, { once: true });
+  popup.addEventListener("popuphidden", event => {
+    if (event.target === popup) win.setTimeout(() => cleanup(null), 0);
+  });
+  doc.getElementById("calendar-popupset").append(popup);
+  try {
+    await doc.l10n.translateElements(translations);
+    if (popup.isConnected) popup.openPopupAtScreen(options.x, options.y, true);
+  } catch (error) {
+    cleanup(null);
+    throw error;
+  }
+  return finished;
+}
+
+async function executeRowCommand(win, ref, item, command, managed) {
+  if (command === "open") {
+    if (item.isTodo() && !managed) win.modifyEventWithDialog(item, true);
+    else win.openEventDialogForViewing(item, null);
+    return;
+  }
+  if (managed) throw Error("计划事件只能查看");
+  if (command === "copy") {
+    win.copyToClipboard([item]);
+    return;
+  }
+  const calendar = item.calendar;
+  if (!mayEdit(item)) throw Error("任务或事件不可编辑");
+  if (command === "edit") {
+    win.modifyEventWithDialog(item, true);
+    return;
+  }
+  online(calendar);
+  if (command === "delete" && cal.acl.userCanDeleteItemsFromCalendar(calendar)) {
+    // Let Thunderbird apply its own confirmation, recurrence and attendance rules.
+    win.calendarViewController.deleteOccurrences([item], false, false);
+    return;
+  }
+  if (!item.isTodo()) throw Error("此操作仅适用于任务");
+  const original = await authoritative(calendar, ref, item);
+  if (!original?.isTodo() || !mayEdit(original)) throw Error("任务已不存在或不可编辑");
+  const updated = original.clone();
+  const [action, value] = command.split(":");
+  let properties;
+  if (action === "toggle" || (action === "progress" && progressChoices.includes(Number(value)))) {
+    const percent = action === "toggle" ? (original.isCompleted ? 0 : 100) : Number(value);
+    updated.percentComplete = percent;
+    if (percent === 0 || percent === 100) updated.isCompleted = percent === 100;
+    else {
+      updated.status = "IN-PROCESS";
+      updated.completedDate = null;
+    }
+    properties = task => [task.percentComplete, task.isCompleted, task.status];
+  } else if (action === "priority" && priorityChoices.some(([priority]) => priority === Number(value))) {
+    updated.priority = Number(value);
+    properties = task => [task.priority];
+  } else if (action === "postpone" && postponeChoices.some(([duration]) => duration === value) &&
+      (original.entryDate || original.dueDate)) {
+    cal.item.shiftOffset(updated, cal.createDuration(value));
+    properties = task => [task.entryDate?.icalString, task.dueDate?.icalString];
+  } else {
+    throw Error("此任务不支持该操作");
+  }
+  await win.doTransaction("modify", updated, calendar, original, null);
+  const stored = await authoritative(calendar, ref, await findItem(calendar, ref));
+  if (!stored || JSON.stringify(properties(stored)) !== JSON.stringify(properties(updated))) {
+    throw Error("任务修改后的日历回读不一致");
+  }
+}
+
 this.TaskPlanner = class extends ExtensionAPI {
   managed = new Set();
   subscribers = new Set();
@@ -865,6 +1030,7 @@ this.TaskPlanner = class extends ExtensionAPI {
 
   onShutdown() {
     if (!this.active) return;
+    for (const win of this.windows.keys()) rowPopups.get(win)?.(null);
     for (const cleanup of [...this.editors]) cleanup();
     for (const win of [...this.windows.keys()]) this.detachWindow(win);
     for (const calendar of this.observed) calendar.removeObserver(this.calendarObserver);
@@ -915,6 +1081,16 @@ this.TaskPlanner = class extends ExtensionAPI {
         return item?.isTodo() ? taskView(item) : null;
       },
       setOrder,
+      rowMenu: async (ref, options) => {
+        const item = await findItem(calendarById(ref.calendarId), ref);
+        if (!item) throw Error("找不到此任务或事件");
+        return openRowPopup(mainWindow(), item, options, this.isManaged(item));
+      },
+      rowMenuCommand: async (ref, command) => {
+        const item = await findItem(calendarById(ref.calendarId), ref);
+        if (!item) throw Error("找不到此任务或事件");
+        await executeRowCommand(mainWindow(), ref, item, command, this.isManaged(item));
+      },
       openItem: async ref => {
         const item = await findItem(calendarById(ref.calendarId), ref);
         if (!item) throw Error("找不到此任务或事件");

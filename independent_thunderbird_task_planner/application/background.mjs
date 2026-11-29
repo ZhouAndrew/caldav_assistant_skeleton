@@ -375,6 +375,10 @@ function scheduleManagedCheck(key) {
 
 browser.runtime.onMessage.addListener((message, sender) => {
   if (message.type !== "planner") return undefined;
+  if (message.action === "rowMenu") {
+    return api.rowMenu(message.identity, message).then(command => ({ command }),
+      error => ({ error: error.message || "无法打开 Thunderbird 菜单" }));
+  }
   if (message.action === "wordpressCertificateException") {
     return Promise.resolve().then(async () => {
       const origin = new URL(dailyLogEndpoint(message.site.trim())).origin;
@@ -400,6 +404,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
         return model();
       case "nativeFilter": return api.nativeFilter();
       case "openItem": await api.openItem(message.identity); break;
+      case "rowMenuCommand": await api.rowMenuCommand(message.identity, message.command); break;
       case "filter":
         state.filter = message.filter;
         await persist();
