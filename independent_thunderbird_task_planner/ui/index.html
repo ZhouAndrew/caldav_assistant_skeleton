@@ -73,9 +73,10 @@
       </fieldset>
       <fieldset class="grid">
         <legend>日历与提醒</legend>
-        <label><input name="enabled" type="checkbox"> 创建计划日历事件并提醒</label>
+        <label><input name="enabled" type="checkbox" checked> 创建计划日历事件并提醒</label>
         <label>目标日历 <select name="target"></select></label>
-        <label>提前（分钟） <input name="lead" type="number" min="0" max="1440" required></label>
+        <label>提醒时间（提前分钟数） <input name="leads" type="text" required placeholder="例如 10，5，0" aria-describedby="reminder-help"></label>
+        <p id="reminder-help">用逗号分隔多个时间，0 表示事件开始时提醒。</p>
         <label>拆分任务提醒 <select name="reminders"><option value="every">每一段</option><option value="first">仅第一段</option></select></label>
       </fieldset>
       <fieldset class="grid">

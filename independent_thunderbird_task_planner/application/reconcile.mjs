@@ -1,9 +1,17 @@
 import { makeSchedule } from "../generated/planner.js";
 
-const fields = ["title", "start", "end", "alarm", "status"];
+const fields = ["title", "start", "end", "status"];
 const noteMarker = "【计划事件 · 只读】";
 const eventRef = record => ({ calendarId: record.calendarId, id: record.uid });
-const unchanged = (a, b) => a && b && fields.every(key => a[key] === b[key]);
+function alarmOffsets(event) {
+  return event.alarms ?? (event.alarm == null ? [] : [event.alarm]);
+}
+
+export function sameAlarms(a, b) {
+  return JSON.stringify(alarmOffsets(a)) === JSON.stringify(alarmOffsets(b));
+}
+
+const unchanged = (a, b) => a && b && fields.every(key => a[key] === b[key]) && sameAlarms(a, b);
 const format = value => new Date(value * 1000).toISOString();
 
 export function scheduleFor(input, settings, locked, now) {
@@ -15,13 +23,13 @@ export function scheduleFor(input, settings, locked, now) {
 function requestEvent(binding, segment, settings) {
   return {
     ...eventRef(binding), owner: binding.uid, title: segment.title, start: segment.start, end: segment.end,
-    alarm: settings.reminders === "first" && segment.ordinal > 1 ? null : settings.lead,
+    alarms: settings.reminders === "first" && segment.ordinal > 1 ? [] : settings.leads,
     status: "CONFIRMED",
   };
 }
 
 function cancelled(event) {
-  return { ...event, alarm: null, status: "CANCELLED" };
+  return { ...event, alarms: [], status: "CANCELLED" };
 }
 
 function snapshot(binding, state, reason, currentTime, sourceMissing = false) {

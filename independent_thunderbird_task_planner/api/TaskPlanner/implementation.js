@@ -91,11 +91,13 @@ function taskView(item) {
 
 function eventView(item) {
   const ref = identity(item);
-  const alarm = item.getAlarms().find(a => a.related === Ci.calIAlarm.ALARM_RELATED_START);
+  const alarms = item.getAlarms()
+    .filter(alarm => alarm.action === "DISPLAY" && alarm.related === Ci.calIAlarm.ALARM_RELATED_START && alarm.offset)
+    .map(alarm => -alarm.offset.inSeconds).sort((a, b) => a - b);
   return { ...ref, key: key(ref), title: item.title || "(无标题)", start: seconds(item.startDate),
     end: seconds(item.endDate), allDay: item.startDate?.isDate ?? false, busy: item.getProperty("TRANSP") !== "TRANSPARENT",
     status: item.status || "", owner: item.getProperty(OWNER) || "", note: String(item.getProperty("DESCRIPTION") || ""),
-    alarm: alarm ? -alarm.offset.inSeconds : null, revision: item.icalString,
+    alarms, revision: item.icalString,
     calendarName: item.calendar.name, color: item.calendar.getProperty("color") || "" };
 }
 
@@ -238,13 +240,13 @@ async function writeEvent(data, expected) {
   item.setProperty("DESCRIPTION", NOTE);
   item.setProperty("TRANSP", item.status === "CANCELLED" ? "TRANSPARENT" : "OPAQUE");
   item.clearAlarms();
-  if (data.alarm !== null) {
+  for (const lead of data.alarms) {
     const alarm = new CalAlarm();
     alarm.action = "DISPLAY";
     alarm.description = data.title;
     alarm.related = Ci.calIAlarm.ALARM_RELATED_START;
     const offset = cal.createDuration();
-    offset.inSeconds = -data.alarm;
+    offset.inSeconds = -lead;
     alarm.offset = offset;
     item.addAlarm(alarm);
   }
@@ -253,8 +255,10 @@ async function writeEvent(data, expected) {
   const saved = await authoritative(calendar, data, await findItem(calendar, data));
   if (!saved) throw Error("找不到写入后的计划事件");
   const result = eventView(saved);
-  if (["id", "calendarId", "owner", "title", "start", "end", "alarm", "status"]
-    .some(property => result[property] !== data[property]) || !result.note.includes(NOTE)) {
+  if (["id", "calendarId", "owner", "title", "start", "end", "status"]
+    .some(property => result[property] !== data[property]) ||
+      JSON.stringify(result.alarms) !== JSON.stringify(data.alarms) ||
+      saved.getAlarms().length !== data.alarms.length || !result.note.includes(NOTE)) {
     throw Error("计划事件回读不一致");
   }
   return result;

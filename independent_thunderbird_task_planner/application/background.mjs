@@ -1,13 +1,15 @@
 import { assignOrder, positive } from "../generated/planner.js";
-import { baseFilter, defaults, validateSettings } from "./settings.mjs";
-import { archiveElapsed, lockedSegments, reconcile, scheduleFor } from "./reconcile.mjs";
+import { baseFilter, isPlanReady, normalizeSettings, validateSettings } from "./settings.mjs";
+import { archiveElapsed, lockedSegments, reconcile, sameAlarms, scheduleFor } from "./reconcile.mjs";
 import { dailyLogEndpoint, processOutbox } from "./wordpress.mjs";
 
 const api = browser.TaskPlanner;
 const store = browser.storage.local;
 const now = () => Math.floor(Date.now() / 1000);
 const persisted = await store.get(["planner", "wordpress", "outbox"]);
-const state = persisted.planner || { filter: baseFilter, settings: defaults, firstSeen: {}, bindings: {}, history: {} };
+const state = persisted.planner || { filter: baseFilter, firstSeen: {}, bindings: {}, history: {} };
+state.settings = normalizeSettings(state.settings);
+if (state.plan) state.plan.settings = normalizeSettings(state.plan.settings);
 const wordpress = persisted.wordpress || { enabled: false, site: "", user: "", password: "" };
 const delivery = { outbox: persisted.outbox || {}, history: state.history };
 let queue = Promise.resolve();
@@ -72,7 +74,7 @@ async function readInputs(day, filter, settings) {
 
 async function activePlan() {
   const { day } = await api.clock("", []);
-  if (!state.settings.enabled) return null;
+  if (!isPlanReady(state.settings)) return null;
   if (!state.plan || state.plan.day !== day) {
     state.plan = { id: crypto.randomUUID(), day, settings: state.settings, filter: state.plan?.filter || state.filter };
     state.suspended = "";
@@ -230,8 +232,8 @@ function scheduleManagedCheck(key) {
       if (!binding?.last) continue;
       const actual = await api.getEvent({ calendarId: binding.calendarId, id: binding.uid }, false);
       const missingNote = actual && !actual.note.includes("【计划事件 · 只读】");
-      const mismatch = !actual || ["title", "start", "end", "status", "alarm", "owner"]
-        .some(property => actual[property] !== binding.last[property]);
+      const mismatch = !actual || !sameAlarms(actual, binding.last) ||
+        ["title", "start", "end", "status", "owner"].some(property => actual[property] !== binding.last[property]);
       if (mismatch || missingNote) {
         if (state.history[binding.uid]) binding.notice = "归档事件在外部被改动，历史快照保持原样";
         else if (mismatch || state.settings.missingNote === "restore") update.push(binding);

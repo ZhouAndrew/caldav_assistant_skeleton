@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { assignOrder, makeSchedule } from "../generated/planner.js";
-import { validateSettings } from "../application/settings.mjs";
-import { archiveElapsed, reconcile } from "../application/reconcile.mjs";
+import { isPlanReady, normalizeSettings, validateSettings } from "../application/settings.mjs";
+import { archiveElapsed, reconcile, sameAlarms } from "../application/reconcile.mjs";
 
 const task = (key, estimate, created = 0, order = null) => ({
   key, title: key, estimate, created, order, calendarId: "source", id: key, recurrence: "",
@@ -53,7 +53,7 @@ test("rescheduling keeps the UID, cancellation disarms the event, history stays 
     getTask: async () => null,
     setManaged: async () => {},
   };
-  const plan = { day: "2026-11-29", settings: { ...options, target: "target", lead: 0, retry: "auto",
+  const plan = { day: "2026-11-29", settings: { ...options, target: "target", leads: [0, 300], retry: "auto",
     reminders: "every", surplus: "cancel", external: "ask", avoidBusy: true } };
   const persist = async () => {};
   const run = tasks => reconcile({ api, state, plan,
@@ -61,14 +61,30 @@ test("rescheduling keeps the UID, cancellation disarms the event, history stays 
   await run([task("A", 900), task("B", 900)]);
   const [first, second] = Object.keys(state.bindings);
   assert.equal(events.get(second).start, 2700);
+  assert.deepEqual(events.get(second).alarms, [0, 300]);
   await run([task("A", 1000), task("B", 900)]);
   assert.deepEqual([...events.keys()], [first, second]);
   assert.equal(events.get(second).start, 2800);
   await run([task("B", 900)]);
   assert.equal(events.get(first).status, "CANCELLED");
-  assert.equal(events.get(first).alarm, null);
+  assert.deepEqual(events.get(first).alarms, []);
   const history = JSON.stringify(state.history[first]);
   await archiveElapsed({ api, state, now: 10000, persist });
   assert.equal(JSON.stringify(state.history[first]), history);
   assert.equal(state.history[second].status, "CONFIRMED");
+});
+
+test("new plans enable event creation, migrate old reminders and validate multiple offsets", () => {
+  const old = normalizeSettings({ enabled: false, lead: 120 });
+  assert.equal(old.enabled, false);
+  assert.deepEqual(old.leads, [120]);
+  assert.equal(isPlanReady(normalizeSettings()), false);
+  const saved = validateSettings({ target: "target", windows: [{ start: "09:00", end: "10:00" }],
+    leads: [300, 0, 300, 60] });
+  assert.equal(isPlanReady(saved), true);
+  assert.deepEqual(saved.leads, [0, 60, 300]);
+  assert.throws(() => validateSettings({ ...saved, leads: [NaN] }), /提醒/);
+  assert.equal(sameAlarms({ alarms: [120] }, { alarm: 120 }), true);
+  assert.equal(sameAlarms({ alarms: [] }, { alarm: null }), true);
+  assert.equal(sameAlarms({ alarms: [120, 300] }, { alarm: 120 }), false);
 });

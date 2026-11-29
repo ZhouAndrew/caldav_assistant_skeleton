@@ -204,7 +204,7 @@ function render() {
     } else if (target) activatePage("plan");
   }
   if (!filterLoaded) loadFilter(data.filter);
-  $("applyPlanFilter").hidden = !data.settings.enabled || JSON.stringify(data.filter) === JSON.stringify(data.planFilter);
+  $("applyPlanFilter").hidden = !data.settings.enabled || !data.planFilter || JSON.stringify(data.filter) === JSON.stringify(data.planFilter);
   $("retryPlan").hidden = !data.planError;
   $("restorePlan").hidden = !/外部|其他客户端/.test(data.planError);
   if (data.planError) show(data.planError, true);
@@ -253,7 +253,8 @@ function loadSettings() {
     const input = settingsForm.elements[key];
     if (!input) continue;
     if (input.type === "checkbox") input.checked = value;
-    else if (["minimum", "fallback", "lead"].includes(key)) input.value = value === null ? "" : value / 60;
+    else if (key === "leads") input.value = value.map(seconds => seconds / 60).join("，");
+    else if (["minimum", "fallback"].includes(key)) input.value = value === null ? "" : value / 60;
     else input.value = value;
   }
   $("windows").replaceChildren();
@@ -323,7 +324,9 @@ settingsForm.onsubmit = invoke(async event => {
   event.preventDefault();
   const fields = Object.fromEntries(new FormData(settingsForm));
   for (const check of settingsForm.querySelectorAll('input[type="checkbox"]')) fields[check.name] = check.checked;
-  for (const key of ["minimum", "fallback", "lead"]) fields[key] = fields[key] === "" ? null : Number(fields[key]) * 60;
+  for (const key of ["minimum", "fallback"]) fields[key] = fields[key] === "" ? null : Number(fields[key]) * 60;
+  fields.leads = fields.leads.trim().split(/[\s,，、]+/u).map(value =>
+    /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 60 : NaN);
   fields.windows = [...$("windows").children].map(row => {
     const [start, end] = [...row.querySelectorAll("input")].map(input => input.value);
     return { start, end: end === "00:00" ? "24:00" : end };

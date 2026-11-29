@@ -290,8 +290,10 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         end_time = (local + timedelta(minutes=32)).strftime("%H:%M")
         if start_time >= end_time:
             raise RuntimeError("Run schedule acceptance away from midnight")
-        planner_dom("""d.querySelector('[data-page="settings"]').click(); d.getElementById("addWindow").click();
-          const f=d.getElementById("settingsForm"); f.elements.enabled.checked=true;
+        assert planner_dom("""d.querySelector('[data-page="settings"]').click(); d.getElementById("addWindow").click();
+          const f=d.getElementById("settingsForm");
+          if(!f.elements.enabled.checked)return false;
+          f.elements.leads.value="1，0";
           const options=[...f.elements.target.options]; f.elements.target.value=options.find(o=>o.value==="planner-test").value;
           d.querySelector('[data-bound="start"]').value=arguments[0];
           d.querySelector('[data-bound="end"]').value=arguments[1]; f.requestSubmit(); return true;""", [start_time, end_time])
@@ -304,9 +306,10 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             return "\n".join(data.text for data in root.iter("{urn:ietf:params:xml:ns:caldav}calendar-data")
                              if data.text and "X-ZHOUANDREW-PLANNER-BINDING" in data.text)
 
-        original = wait(lambda: (body if body.count("BEGIN:VEVENT") == 2 and body.count("BEGIN:VALARM") == 2 else False)
+        original = wait(lambda: (body if body.count("BEGIN:VEVENT") == 2 and body.count("BEGIN:VALARM") == 4 else False)
                         if (body := event_data()) else False, 55)
-        report["checks"]["nativePlannedEventsWithAlarms"] = True
+        assert original.count("TRIGGER:-PT1M") == 2
+        report["checks"]["defaultEventCreationWithMultipleAlarms"] = True
         import re
         uid_before = set(re.findall(r"(?m)^UID:(.+)$", original))
         dates_before = re.findall(r"(?m)^DTSTART:(.+)$", original)
@@ -323,7 +326,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         http("PUT", "/planner/test/planner-beta.ics", stored.replace("STATUS:NEEDS-ACTION", "STATUS:CANCELLED"))
         chrome("""const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
           cal.manager.getCalendarById("planner-test").refresh();""")
-        wait(lambda: "STATUS:CANCELLED" in event_data() and event_data().count("BEGIN:VALARM") == 1, 55)
+        wait(lambda: "STATUS:CANCELLED" in event_data() and event_data().count("BEGIN:VALARM") == 2, 55)
         report["checks"]["cancelRemovesAlarm"] = True
 
         chrome("""const ids=arguments[0], w=Services.wm.getMostRecentWindow("mail:3pane");
@@ -371,7 +374,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             raise
         after_restart = event_data()
         assert set(re.findall(r"(?m)^UID:(.+)$", after_restart)) == uid_before
-        assert after_restart.count("BEGIN:VALARM") == 1
+        assert after_restart.count("BEGIN:VALARM") == 2
         report["checks"]["restartPreservesEventBindings"] = True
         planner_dom("""d.querySelector('[data-page="history"]').click();return true;""")
         wait(lambda: planner_dom('return d.getElementById("archives")?.textContent.includes("已取消");'))
@@ -393,7 +396,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             assert next_time.date() == local.date()
             planner_dom("""d.querySelector('[data-page="settings"]').click();
               const f=d.getElementById("settingsForm");
-              f.elements.lead.value="0";
+              f.elements.leads.value="0";
               d.querySelector('[data-bound="start"]').value=arguments[0];
               d.querySelector('[data-bound="end"]').value=arguments[1];
               f.requestSubmit(); return true;""", [next_time.strftime("%H:%M"), end_time.strftime("%H:%M")])
