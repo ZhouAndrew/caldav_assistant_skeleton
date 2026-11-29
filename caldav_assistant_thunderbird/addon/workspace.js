@@ -13,6 +13,7 @@ async function refreshAll() {
     const ref=AssistantActionPlan.parseIdentity(pointer);
     const task=ref ? await browser.ThunderbirdCalDAV.getTask(ref.calendarId,ref.id,ref.recurrenceId || "") : null;
     if(sequence!==refreshSequence || actionRunning) return;
+    $("open-task-planning").disabled = planningBusy || !planningForm.hidden || (!ref && selected.length !== 1);
     $("no-current").hidden=pointer!==null;
     $("current-work").hidden=pointer===null;
 
@@ -52,3 +53,121 @@ setInterval(()=>{if(!actionRunning)refreshAll();},500);
 void browser.runtime.sendMessage({type:"assistant-reconcile-current-work"})
   .catch(error => showNotice(String(error?.message || error),true));
 refreshAll();
+
+let planningDraft = null;
+let planningBusy = false;
+let planningEvents = [];
+const planningForm = $("task-planning");
+
+function localDateValue(date) {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+    .map((part, index) => String(part).padStart(index === 0 ? 4 : 2, "0"))
+    .join("-");
+}
+
+function showPlanningOptions() {
+  const eventList = $("planning-event");
+  const linked = planningDraft.previous.relatedEvent;
+  eventList.replaceChildren(new Option(linked ? linked.title || linked.uid : "未关联事件", ""));
+  if (linked) eventList.add(new Option("移除当前关联", "remove"));
+  planningEvents.forEach((event, index) => {
+    const label = [event.start?.icalString, event.title || "(无标题)", event.calendarName]
+      .filter(Boolean).join(" · ");
+    eventList.add(new Option(label, String(index)));
+  });
+}
+
+function setPlanningBusy(busy) {
+  planningBusy = busy;
+  $("open-task-planning").disabled = busy || !planningForm.hidden;
+  for (const control of planningForm.elements) control.disabled = busy;
+}
+
+$("open-task-planning").addEventListener("click", async () => {
+  if (planningBusy || !planningForm.hidden) return;
+  setPlanningBusy(true);
+  try {
+    const current = AssistantActionPlan.parseIdentity(await AssistantStorage.getCurrentWorkId());
+    const selected = current ? [] : await browser.TaskFix.getSelectedTasks();
+    const target = current || (selected.length === 1 ? selected[0] : null);
+    if (!target) throw new Error("请先在 Thunderbird 原生 Tasks 中选择一个任务。");
+    const {calendarId, id, recurrenceId = ""} = target;
+    const reference = {calendarId, id, recurrenceId};
+    const task = await browser.ThunderbirdCalDAV.getTask(calendarId, id, recurrenceId);
+    const previous = AssistantActionPlan.readTaskPlanning(task.description || "");
+    planningDraft = {reference, previous};
+    planningEvents = [];
+    $("planning-title").textContent = task.title || "(无标题)";
+    $("planning-estimate").value = previous.estimateMinutes ?? "";
+    $("planning-date").value = localDateValue(new Date());
+    showPlanningOptions();
+    planningForm.hidden = false;
+    $("notice").hidden = true;
+  } catch (error) {
+    showNotice(String(error?.message || error), true);
+  } finally {
+    setPlanningBusy(false);
+    if (!planningForm.hidden) $("planning-estimate").focus();
+    else void refreshAll();
+  }
+});
+
+$("planning-search").addEventListener("click", async () => {
+  if (planningBusy || !planningDraft) return;
+  const start = $("planning-date").value;
+  if (!start) {
+    showNotice("请选择查找事件的起始日期。", true);
+    return;
+  }
+  setPlanningBusy(true);
+  try {
+    const end = new Date(start + "T00:00");
+    end.setDate(end.getDate() + 7);
+    const events = await browser.ThunderbirdCalDAV.listEvents(
+      "", start + "T00:00", localDateValue(end) + "T00:00"
+    );
+    planningEvents = events.filter(event => event.id && event.calendarId)
+      .sort((a, b) => (a.start?.icalString || "").localeCompare(b.start?.icalString || ""));
+    showPlanningOptions();
+    showNotice(planningEvents.length ? `找到 ${planningEvents.length} 个事件。` : "这一周没有找到事件。");
+  } catch (error) {
+    showNotice(String(error?.message || error), true);
+  } finally {
+    setPlanningBusy(false);
+  }
+});
+
+$("close-task-planning").addEventListener("click", () => {
+  planningDraft = null;
+  planningEvents = [];
+  planningForm.hidden = true;
+  void refreshAll();
+});
+
+planningForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (planningBusy || !planningDraft || !planningForm.reportValidity()) return;
+  const {reference, previous} = planningDraft;
+  const minutes = $("planning-estimate");
+  const estimateMinutes = minutes.value === "" ? null : minutes.valueAsNumber;
+  const selection = $("planning-event").value;
+  const candidate = selection !== "" && selection !== "remove" ? planningEvents[Number(selection)] : null;
+  const eventSelection = candidate ? {calendarId: candidate.calendarId, id: candidate.id} :
+    selection === "remove" ? null : undefined;
+  setPlanningBusy(true);
+  try {
+    await browser.runtime.sendMessage({
+      type: "assistant-save-task-planning", reference, previous, estimateMinutes,
+      ...(eventSelection === undefined ? {} : {eventSelection}),
+    });
+    planningDraft = null;
+    planningEvents = [];
+    planningForm.hidden = true;
+    showNotice("任务规划已保存并回读验证。");
+  } catch (error) {
+    showNotice(String(error?.message || error), true);
+  } finally {
+    setPlanningBusy(false);
+    void refreshAll();
+  }
+});
