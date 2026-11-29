@@ -150,7 +150,7 @@ async function updatePlan(manual = false, restore = false) {
       checkCalendar = false;
       const failures = await disarmFutureEvents({ api, state, now: currentTime, persist, verify });
       const savedPlan = state.plan;
-      if (savedPlan && boundSourceIds().length) {
+      if (savedPlan && boundTaskRefs().length) {
         const input = await readInputs(savedPlan.day, savedPlan.filter, savedPlan.settings);
         const result = await reconcile({ api, state, plan: savedPlan, input, now: currentTime, persist, manual, paused: true });
         failures.push(...result.failures);
@@ -293,20 +293,20 @@ async function openPlanner(key = "") {
   planTab = (await browser.tabs.create({ url })).id;
 }
 
-function boundSourceIds() {
+function boundTaskRefs() {
   const time = now();
-  return [...new Set(Object.values(state.bindings).filter(binding => !state.history[binding.uid] &&
-    (!binding.last || binding.last.end > time)).map(binding => binding.taskRef.calendarId))];
+  return Object.values(state.bindings).filter(binding => !state.history[binding.uid] &&
+    (!binding.last || binding.last.end > time)).map(binding => binding.taskRef);
 }
 
 function refreshBoundSources() {
   if (sourceRefresh) return sourceRefresh;
-  const ids = boundSourceIds();
-  if (!ids.length) {
+  const refs = boundTaskRefs();
+  if (!refs.length) {
     sourceSyncError = "";
     return Promise.resolve([]);
   }
-  sourceRefresh = api.refreshTaskSources(ids).then(failures => {
+  sourceRefresh = run(() => api.refreshTaskSources(refs)).then(failures => {
     sourceSyncError = failures.length ? "源任务同步失败：" + failures.join("；") : "";
     return failures;
   }, () => {
@@ -379,10 +379,8 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
   if (message.action === "refreshEvents") {
     return queue.then(async () => ({
-      failures: [...new Set((await Promise.all([
-        api.refreshEventCalendars(state.filter.calendarIds, state.settings.target),
-        refreshBoundSources(),
-      ])).flat())],
+      failures: await api.refreshEventCalendars(state.filter.calendarIds, state.settings.target,
+        [...new Set(boundTaskRefs().map(ref => ref.calendarId))]),
     })).catch(error => ({ error: error.message || "无法刷新事件" }));
   }
   if (message.action === "testWordPress") {

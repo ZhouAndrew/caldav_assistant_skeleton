@@ -11,6 +11,9 @@ const { CalAlarm } = ChromeUtils.importESModule("resource:///modules/CalAlarm.sy
 const { CalTransactionManager, CalBatchTransaction } = ChromeUtils.importESModule(
   "resource:///modules/CalTransactionManager.sys.mjs"
 );
+const { CalDavMultigetSyncHandler } = ChromeUtils.importESModule(
+  "resource:///modules/caldav/CalDavRequestHandlers.sys.mjs"
+);
 const ESTIMATE = "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS";
 const ORDER = "X-ZHOUANDREW-PLANNER-ORDER";
 const OWNER = "X-ZHOUANDREW-PLANNER-BINDING";
@@ -278,19 +281,68 @@ function refreshCalendar(calendar) {
   return refresh;
 }
 
-async function refreshEventCalendars(ids, target) {
+async function refreshEventCalendars(ids, target, sourceIds) {
   const calendarsById = new Map(chooseCalendars(ids).map(calendar => [calendar.id, calendar]));
-  const targetCalendar = target && cal.manager.getCalendarById(target);
-  if (targetCalendar && !targetCalendar.getProperty("disabled")) calendarsById.set(target, targetCalendar);
-  const refreshable = [...calendarsById.values()].filter(calendar =>
-    calendar.canRefresh && calendar.getProperty("capabilities.events.supported") !== false);
+  for (const id of [target, ...sourceIds]) {
+    const calendar = id && cal.manager.getCalendarById(id);
+    if (calendar && !calendar.getProperty("disabled")) calendarsById.set(id, calendar);
+  }
+  const sources = new Set(sourceIds);
+  const refreshable = [...calendarsById.values()].filter(calendar => calendar.canRefresh &&
+    (sources.has(calendar.id) || calendar.getProperty("capabilities.events.supported") !== false));
   return refreshCalendars(refreshable);
 }
 
-function refreshTaskSources(ids) {
-  return refreshCalendars(ids.map(id => cal.manager.getCalendarById(id)).filter(calendar =>
-    calendar?.canRefresh && !calendar.getProperty("disabled") &&
-      calendar.getProperty("capabilities.tasks.supported") !== false));
+async function refreshBoundTasks(calendar, ids) {
+  online(calendar);
+  const provider = calendar.wrappedJSObject?.mUncachedCalendar?.wrappedJSObject;
+  if (calendar.type !== "caldav" || !provider?.isCached) return;
+
+  const items = await Promise.all(ids.map(id => calendar.getItem(id)));
+  const paths = items.filter(item => item?.isTodo()).map(item =>
+    provider.ensureDecodedPath(provider.makeUri(provider.getItemLocationPath(item)).pathQueryRef));
+  if (!paths.length) return;
+
+  // A whole-calendar reload makes Thunderbird rebuild already-fired alarms.
+  // The native multiget updates only these cached tasks and does not emit onLoad.
+  const base = provider.makeUri();
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+      timer.initWithCallback(() => reject(Error("源任务回读超时")), 15000, Ci.nsITimer.TYPE_ONE_SHOT);
+      const listener = {
+        QueryInterface: ChromeUtils.generateQI(["calIGenericOperationListener"]),
+        onResult(operation) {
+          if (operation?.isPending) return;
+          if (!operation || Components.isSuccessCode(operation.status)) resolve();
+          else reject(Error("源任务回读失败"));
+        },
+      };
+      new CalDavMultigetSyncHandler(paths, provider, base, null, false, null, listener).doMultiGet();
+    });
+  } finally {
+    timer?.cancel();
+  }
+}
+
+async function refreshTaskSources(refs) {
+  const groups = new Map();
+  for (const ref of refs) {
+    if (!groups.has(ref.calendarId)) groups.set(ref.calendarId, new Set());
+    groups.get(ref.calendarId).add(ref.id);
+  }
+  const errors = await Promise.all([...groups].map(async ([id, ids]) => {
+    const calendar = cal.manager.getCalendarById(id);
+    if (!calendar || calendar.getProperty("disabled")) return "源任务日历暂不可用";
+    try {
+      await refreshBoundTasks(calendar, [...ids]);
+      return "";
+    } catch (error) {
+      return calendar.name + "：" + (error.message || "刷新失败");
+    }
+  }));
+  return errors.filter(Boolean);
 }
 
 async function refreshCalendars(calendars) {

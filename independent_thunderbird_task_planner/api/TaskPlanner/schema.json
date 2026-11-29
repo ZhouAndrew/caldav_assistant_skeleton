@@ -72,7 +72,8 @@
         "async": true,
         "parameters": [
           { "name": "calendarIds", "type": "any" },
-          { "name": "target", "type": "string" }
+          { "name": "target", "type": "string" },
+          { "name": "sourceIds", "type": "array", "items": { "type": "string" } }
         ]
       },
       {
@@ -80,7 +81,8 @@
         "type": "function",
         "async": true,
         "parameters": [
-          { "name": "calendarIds", "type": "array", "items": { "type": "string" } }
+          { "name": "tasks", "type": "array",
+            "items": { "type": "object", "additionalProperties": { "type": "any" } } }
         ]
       },
       {
