@@ -472,6 +472,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                 return False
 
             wait(clipboard_original_deleted, 20)
+            print("Native cut confirmed on the CalDAV server", flush=True)
             assert open_menu("#agenda tr", "Fixture meeting 1")
             wait(lambda: menu_command("paste"), 10)
 

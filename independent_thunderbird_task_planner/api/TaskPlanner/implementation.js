@@ -1125,7 +1125,18 @@ this.TaskPlanner = class extends ExtensionAPI {
         const win = mainWindow();
         if (command === "paste") {
           if (!win.canPaste()) throw Error("剪贴板没有可粘贴的日历项目，或当前没有可写日历");
-          win.pasteFromClipboard();
+          // Pasting a dated item uses the native calendar's selected day. The
+          // planner can be opened before Thunderbird has initialized that view.
+          try {
+            const view = win.currentView();
+            if (!view?.selectedDay) {
+              win.switchToView(view ? view.id.replace(/-view$/, "") : "month");
+              if (!win.currentView()?.selectedDay) win.currentView()?.goToDay(cal.dtz.now());
+            }
+            win.pasteFromClipboard();
+          } catch (error) {
+            throw Error("无法在 Thunderbird 中粘贴：" + (error.message || String(error)));
+          }
           return;
         }
         const item = await findItem(calendarById(ref.calendarId), ref);
