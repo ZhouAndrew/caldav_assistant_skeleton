@@ -110,6 +110,49 @@ test("disarming clears future reminders while leaving started and archived event
   assert.deepEqual(events.get("archived").alarms, [0, 60]);
 });
 
+test("bound tasks report why they exited, and unavailable calendars are not mistaken for deletion", async () => {
+  const base = [task("complete", 600), task("cancel", 600), task("deleted", 600), task("filtered", 600)];
+  const state = { bindings: {}, history: {} };
+  const events = new Map();
+  let unavailable = true;
+  const api = {
+    getEvent: async ref => events.get(ref.id) ?? null,
+    getTask: async () => {
+      if (unavailable) throw Error("源任务日历暂不可用");
+      return null;
+    },
+    writeEvent: async data => {
+      const saved = { ...data, revision: crypto.randomUUID(), note: "【计划事件 · 只读】" };
+      events.set(data.id, saved);
+      return saved;
+    },
+    setManaged: async () => {},
+  };
+  const plan = { day: "2026-11-29", settings: { ...options, target: "target", leads: [0], retry: "auto",
+    reminders: "every", surplus: "cancel", external: "ask", avoidBusy: true } };
+  const run = (tasks, universe, now, paused = false) => reconcile({ api, state, plan,
+    input: { tasks, universe, events: [], windows: [{ start: 1800, end: 7200 }] },
+    now, paused, persist: async () => {} });
+  await run(base, base, 100);
+  const before = JSON.stringify([...events]);
+  const universe = [{ ...base[0], completed: true }, { ...base[1], status: "CANCELLED" }, base[3]];
+  await assert.rejects(run([], universe, 1900, true), /源任务日历暂不可用/);
+  assert.equal(JSON.stringify([...events]), before);
+  assert.deepEqual(state.history, {});
+  unavailable = false;
+  await run([], universe, 1900, true);
+  const history = Object.fromEntries(Object.values(state.history).map(entry => [entry.taskRef.id, entry]));
+  assert.equal(history.complete.reason, "源任务已完成");
+  assert.equal(events.get(history.complete.archiveId).status, "CONFIRMED");
+  assert.match(history.cancel.reason, /源任务已取消/);
+  assert.match(history.deleted.reason, /源任务已删除/);
+  assert.equal(history.deleted.sourceMissing, true);
+  assert.match(history.filtered.reason, /源任务已退出计划筛选/);
+  for (const id of ["cancel", "deleted", "filtered"]) {
+    assert.deepEqual(events.get(history[id].archiveId).alarms, []);
+  }
+});
+
 test("new plans enable event creation, migrate old reminders and validate multiple offsets", () => {
   const old = normalizeSettings({ enabled: false, lead: 120 });
   assert.equal(old.enabled, false);

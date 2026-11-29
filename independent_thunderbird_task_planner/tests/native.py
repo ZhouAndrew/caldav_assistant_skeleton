@@ -633,12 +633,11 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         stored = http("GET", "/planner/test/planner-beta.ics")
         http("PUT", "/planner/test/planner-beta.ics", stored.replace(
             "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:735", "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:810"))
-        chrome("""const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
-          cal.manager.getCalendarById("planner-test").refresh();""")
+        print("Waiting for background detection of a server-side source task edit", flush=True)
         updated = wait(lambda: (value if re.findall(r"(?m)^DTSTART:(.+)$", value) != dates_before else False)
-                       if (value := event_data()) else False, 55)
+                       if (value := event_data()) else False, 95)
         assert set(re.findall(r"(?m)^UID:(.+)$", updated)) == uid_before
-        report["checks"]["sourceMutationUpdatesSameEvent"] = True
+        report["checks"]["backgroundSourceMutationReusesOriginalEvent"] = True
         stored = http("GET", "/planner/test/planner-beta.ics")
         http("PUT", "/planner/test/planner-beta.ics", stored.replace("STATUS:NEEDS-ACTION", "STATUS:CANCELLED"))
         chrome("""const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
@@ -698,7 +697,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         assert after_restart.count("BEGIN:VALARM") == 2
         report["checks"]["restartPreservesEventBindings"] = True
         planner_dom("""d.querySelector('[data-page="history"]').click();return true;""")
-        wait(lambda: planner_dom('return d.getElementById("archives")?.textContent.includes("已取消");'))
+        wait(lambda: planner_dom('return d.getElementById("archives")?.textContent.includes("源任务已取消");'))
         report["checks"]["archiveAvailableAfterRestart"] = True
         if args.review_ui:
             capture("04-archive-after-restart")
@@ -764,6 +763,18 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
               w.location.href==="chrome://calendar/content/calendar-alarm-dialog.xhtml");"""), 10)
             report["checks"]["bothNativeAlarmsFiredForSameEvent"] = True
             report["checks"]["nativeReminderWindowOpened"] = True
+            before_completion = event_data()
+            source_path = "/planner/test/planner-alpha.ics"
+            source = http("GET", source_path)
+            completed = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            source = source.replace("STATUS:NEEDS-ACTION",
+                                    f"STATUS:COMPLETED\r\nPERCENT-COMPLETE:100\r\nCOMPLETED:{completed}")
+            http("PUT", source_path, source)
+            refresh_calendar()
+            assert planner_dom("""d.querySelector('[data-page="history"]').click();return true;""") is True
+            wait(lambda: planner_dom('return d.getElementById("archives").textContent.includes("源任务已完成");') is True)
+            assert event_data() == before_completion
+            report["checks"]["sourceCompletionArchivesStartedEventWithoutRewritingIt"] = True
     finally:
         if client:
             try:

@@ -76,6 +76,14 @@
         ]
       },
       {
+        "name": "refreshTaskSources",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "calendarIds", "type": "array", "items": { "type": "string" } }
+        ]
+      },
+      {
         "name": "getTask",
         "type": "function",
         "async": true,

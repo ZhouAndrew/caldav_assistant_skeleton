@@ -28,6 +28,8 @@ let checkCalendar = false;
 let attemptedSignature = "";
 let retryAfter = 0;
 let planError = "";
+let sourceSyncError = "";
+let sourceRefresh;
 let planTab;
 
 const persist = () => store.set({ planner: state });
@@ -147,12 +149,18 @@ async function updatePlan(manual = false, restore = false) {
       const verify = manual || checkCalendar;
       checkCalendar = false;
       const failures = await disarmFutureEvents({ api, state, now: currentTime, persist, verify });
+      const savedPlan = state.plan;
+      if (savedPlan && boundSourceIds().length) {
+        const input = await readInputs(savedPlan.day, savedPlan.filter, savedPlan.settings);
+        const result = await reconcile({ api, state, plan: savedPlan, input, now: currentTime, persist, manual, paused: true });
+        failures.push(...result.failures);
+      }
       planError = failures.join("；");
       return;
     }
     const input = await readInputs(plan.day, plan.filter, plan.settings);
-    const signature = JSON.stringify([plan.day, plan.filter, plan.settings, input.tasks.map(({ key, title, estimate, effective }) =>
-      [key, title, estimate, effective]), input.events.filter(event => plan.settings.avoidBusy && event.busy).map(event =>
+    const signature = JSON.stringify([plan.day, plan.filter, plan.settings, input.tasks.map(task =>
+      [task.key, task.title, task.estimate, task.effective, task.status, task.start, task.due, task.percent]), input.events.filter(event => plan.settings.avoidBusy && event.busy).map(event =>
       [event.key, event.start, event.end, event.status]).sort()]);
     if (!manual && !checkCalendar && signature === plan.reconciledSignature) return;
     if (!manual && state.suspended) return;
@@ -181,8 +189,9 @@ async function updatePlan(manual = false, restore = false) {
 
 function scheduleUpdate(manual = false) {
   manualUpdateQueued ||= manual;
-  clearTimeout(timer);
+  if (timer !== undefined) return;
   timer = setTimeout(() => {
+    timer = undefined;
     const queuedManualUpdate = manualUpdateQueued;
     manualUpdateQueued = false;
     run(() => updatePlan(queuedManualUpdate)).catch(() => {});
@@ -209,7 +218,7 @@ async function model() {
     }),
     wordpress: { enabled: wordpress.enabled, site: wordpress.site, user: wordpress.user,
       configured: Boolean(wordpressLogin && wordpressLogin.scope === wordpressScope(wordpress.site, wordpress.user)),
-      storageError: wordpressStorageError }, planError };
+      storageError: wordpressStorageError }, planError: [planError, sourceSyncError].filter(Boolean).join("；") };
 }
 
 async function changeOrder(message) {
@@ -284,11 +293,45 @@ async function openPlanner(key = "") {
   planTab = (await browser.tabs.create({ url })).id;
 }
 
+function boundSourceIds() {
+  const time = now();
+  return [...new Set(Object.values(state.bindings).filter(binding => !state.history[binding.uid] &&
+    (!binding.last || binding.last.end > time)).map(binding => binding.taskRef.calendarId))];
+}
+
+function refreshBoundSources() {
+  if (sourceRefresh) return sourceRefresh;
+  const ids = boundSourceIds();
+  if (!ids.length) {
+    sourceSyncError = "";
+    return Promise.resolve([]);
+  }
+  sourceRefresh = api.refreshTaskSources(ids).then(failures => {
+    sourceSyncError = failures.length ? "源任务同步失败：" + failures.join("；") : "";
+    return failures;
+  }, () => {
+    sourceSyncError = "源任务同步失败，等待重试";
+    return [sourceSyncError];
+  }).finally(() => {
+    sourceRefresh = undefined;
+    scheduleUpdate();
+  });
+  return sourceRefresh;
+}
+
 browser.browserAction.onClicked.addListener(() => openPlanner());
-const onCalendarChange = ({ kind, key }) => {
+const onCalendarChange = ({ kind, key, task }) => {
   if (kind === "network") {
     checkCalendar = true;
     attemptedSignature = "";
+    refreshBoundSources();
+  }
+  if (kind === "task" && task && Object.values(state.bindings).some(binding => !state.history[binding.uid] &&
+      binding.taskRef.calendarId === task.calendarId && binding.taskRef.id === task.id &&
+      (!task.recurrence || task.recurrence === binding.taskRef.recurrence))) {
+    // A parent change can affect all of its recurring task occurrences.
+    attemptedSignature = "";
+    checkCalendar = true;
   }
   if (kind === "event" && Object.values(state.bindings).some(binding => eventKey(binding) === key)) {
     scheduleManagedCheck(key);
@@ -336,7 +379,10 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
   if (message.action === "refreshEvents") {
     return queue.then(async () => ({
-      failures: await api.refreshEventCalendars(state.filter.calendarIds, state.settings.target),
+      failures: [...new Set((await Promise.all([
+        api.refreshEventCalendars(state.filter.calendarIds, state.settings.target),
+        refreshBoundSources(),
+      ])).flat())],
     })).catch(error => ({ error: error.message || "无法刷新事件" }));
   }
   if (message.action === "testWordPress") {
@@ -428,7 +474,11 @@ if (state.move) {
   run(recoverMove).catch(error => { planError = error.message; });
 }
 browser.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === "task-planner-maintenance") scheduleUpdate();
+  if (alarm.name === "task-planner-maintenance") {
+    refreshBoundSources();
+    scheduleUpdate();
+  }
 });
 browser.alarms.create("task-planner-maintenance", { periodInMinutes: 1 });
+refreshBoundSources();
 scheduleUpdate();

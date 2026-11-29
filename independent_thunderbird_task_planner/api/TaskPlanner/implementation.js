@@ -20,6 +20,7 @@ const FILTERS = ["all", "notstarted", "overdue", "open", "completed", "today",
 const TYPE = Ci.calICalendar;
 const html = "http://www.w3.org/1999/xhtml";
 const verificationReads = new Map();
+const pendingRefreshes = new Map();
 const itemReadChangeLog = {
   QueryInterface: ChromeUtils.generateQI(["calIGenericOperationListener"]),
   onResult() {},
@@ -136,6 +137,7 @@ function taskView(item) {
   const ref = identity(item);
   return { ...ref, key: key(ref), title: item.title || "(无标题)", status: item.status || "",
     completed: item.isCompleted, created: seconds(item.creationDate), due: seconds(item.dueDate),
+    start: seconds(item.entryDate), percent: item.percentComplete,
     estimate: intProperty(item, ESTIMATE), order: intProperty(item, ORDER),
     calendarName: item.calendar.name, readOnly: !cal.acl.isCalendarWritable(item.calendar) ||
       !cal.acl.userCanModifyItem(item) };
@@ -248,7 +250,8 @@ async function events(query) {
 }
 
 function refreshCalendar(calendar) {
-  return new Promise((resolve, reject) => {
+  if (pendingRefreshes.has(calendar.id)) return pendingRefreshes.get(calendar.id);
+  const refresh = new Promise((resolve, reject) => {
     let finished = false;
     const finish = error => {
       if (finished) return;
@@ -270,7 +273,9 @@ function refreshCalendar(calendar) {
     timer.initWithCallback(() => finish(Error("等待日历刷新超时")), 15000, Ci.nsITimer.TYPE_ONE_SHOT);
     calendar.addObserver(observer);
     Promise.resolve().then(() => calendar.refresh()).catch(finish);
-  });
+  }).finally(() => pendingRefreshes.delete(calendar.id));
+  pendingRefreshes.set(calendar.id, refresh);
+  return refresh;
 }
 
 async function refreshEventCalendars(ids, target) {
@@ -279,7 +284,17 @@ async function refreshEventCalendars(ids, target) {
   if (targetCalendar && !targetCalendar.getProperty("disabled")) calendarsById.set(target, targetCalendar);
   const refreshable = [...calendarsById.values()].filter(calendar =>
     calendar.canRefresh && calendar.getProperty("capabilities.events.supported") !== false);
-  const errors = await Promise.all(refreshable.map(async calendar => {
+  return refreshCalendars(refreshable);
+}
+
+function refreshTaskSources(ids) {
+  return refreshCalendars(ids.map(id => cal.manager.getCalendarById(id)).filter(calendar =>
+    calendar?.canRefresh && !calendar.getProperty("disabled") &&
+      calendar.getProperty("capabilities.tasks.supported") !== false));
+}
+
+async function refreshCalendars(calendars) {
+  const errors = await Promise.all(calendars.map(async calendar => {
     try {
       online(calendar);
       await refreshCalendar(calendar);
@@ -652,7 +667,10 @@ this.TaskPlanner = class extends ExtensionAPI {
       if (!verificationReads.has(calendar?.id)) this.emit({ kind: "load" });
     },
     onAddItem: item => this.changed(item),
-    onModifyItem: item => this.changed(item),
+    onModifyItem: (item, previous) => {
+      this.changed(item);
+      if (previous?.isTodo() && key(identity(previous)) !== key(identity(item))) this.changed(previous);
+    },
     onDeleteItem: item => this.changed(item),
   };
 
@@ -669,7 +687,8 @@ this.TaskPlanner = class extends ExtensionAPI {
 
   changed(item) {
     const ref = identity(item);
-    this.emit({ kind: item.isTodo() ? "task" : "event", key: key(ref) });
+    this.emit({ kind: item.isTodo() ? "task" : "event", key: key(ref),
+      ...(item.isTodo() ? { task: ref } : {}) });
   }
 
   observeCalendar(calendar) {
@@ -832,10 +851,12 @@ this.TaskPlanner = class extends ExtensionAPI {
         });
         return { day: today, values };
       },
-      tasks, events, refreshEventCalendars,
+      tasks, events, refreshEventCalendars, refreshTaskSources,
       getTask: async ref => {
         const calendar = calendarById(ref.calendarId);
+        if (calendar.getProperty("disabled")) throw Error("源任务日历暂不可用");
         const item = await findItem(calendar, ref);
+        if (!item) online(calendar);
         return item?.isTodo() ? taskView(item) : null;
       },
       setOrder,

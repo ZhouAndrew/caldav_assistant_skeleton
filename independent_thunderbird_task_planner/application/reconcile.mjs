@@ -79,19 +79,33 @@ async function synchronize(api, binding, desired, settings) {
   return api.writeEvent(desired, actual?.revision ?? null);
 }
 
-export async function reconcile({ api, state, plan, input, now, persist, manual }) {
+async function exitedSources(api, bindings, state, tasks, universe) {
+  const known = new Map(universe.map(task => [task.key, task]));
+  const exits = new Map();
+  for (const binding of bindings) {
+    if (state.history[binding.uid] || tasks.has(binding.taskKey) || exits.has(binding.taskKey)) continue;
+    const source = known.get(binding.taskKey) ?? await api.getTask(binding.taskRef);
+    const reason = !source ? "源任务已删除" : source.completed ? "源任务已完成" :
+      source.status === "CANCELLED" ? "源任务已取消" : "源任务已退出计划筛选";
+    exits.set(binding.taskKey, { missing: !source, reason });
+  }
+  return exits;
+}
+
+export async function reconcile({ api, state, plan, input, now, persist, manual, paused = false }) {
   const settings = plan.settings;
   const tasks = new Map(input.tasks.map(task => [task.key, task]));
   const bindings = Object.values(state.bindings).filter(binding => binding.day === plan.day);
+  const exits = await exitedSources(api, bindings, state, tasks, input.universe ?? input.tasks);
   const future = [];
   const failures = [];
   for (const binding of bindings) {
     if (state.history[binding.uid]) continue;
     if (binding.last?.end <= now || (binding.last?.start <= now && !tasks.has(binding.taskKey))) {
-      const source = tasks.get(binding.taskKey) ?? await api.getTask(binding.taskRef);
-      snapshot(binding, state, binding.last.end <= now ? "时段已结束" : "任务已退出计划",
-        now, !source);
-    } else if (!binding.last || binding.last.start > now) {
+      const exit = exits.get(binding.taskKey);
+      snapshot(binding, state, binding.last.end <= now ? "时段已结束" : exit.reason,
+        now, exit?.missing);
+    } else if ((!binding.last || binding.last.start > now) && (!paused || exits.has(binding.taskKey))) {
       future.push(binding);
     }
   }
@@ -100,7 +114,8 @@ export async function reconcile({ api, state, plan, input, now, persist, manual 
     return { segments: [], unscheduled: [], failures: [state.suspended] };
   }
 
-  const result = scheduleFor(input, settings, lockedSegments(state, plan.day, now), now);
+  const result = paused ? { segments: [], unscheduled: [] }
+    : scheduleFor(input, settings, lockedSegments(state, plan.day, now), now);
   const used = new Set();
   function remember(binding, error) {
     binding.error = error.message || "日历更新失败";
@@ -145,8 +160,9 @@ export async function reconcile({ api, state, plan, input, now, persist, manual 
       }
       if (binding.last && (actual || binding.deleting)) {
         if (binding.deleting) binding.last = cancelled(binding.last);
-        const source = tasks.get(binding.taskKey) ?? await api.getTask(binding.taskRef);
-        snapshot(binding, state, "未开始，已取消", now, !source);
+        const exit = exits.get(binding.taskKey);
+        snapshot(binding, state, exit ? "未开始，已取消（" + exit.reason + "）" : "未开始，已取消",
+          now, exit?.missing);
       } else if (binding.last) {
         throw Error("待取消的事件已被外部删除");
       } else {
