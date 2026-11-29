@@ -129,6 +129,12 @@
         "parameters": [{ "name": "credential", "type": "any" }]
       },
       {
+        "name": "addWordPressCertificateException",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "origin", "type": "string" }]
+      },
+      {
         "name": "setManaged",
         "type": "function",
         "async": true,

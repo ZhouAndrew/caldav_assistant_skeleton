@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         }
         (profile / "user.js").write_text("\n".join(
             f"user_pref({json.dumps(key)}, {json.dumps(value)});" for key, value in prefs.items()))
-        if wp:
+        if wp and not os.environ.get("PLANNER_TEST_WORDPRESS_EXCEPTION"):
             subprocess.run(["certutil", "-N", "--empty-password", "-d", f"sql:{profile}"], check=True)
             subprocess.run(["certutil", "-A", "-d", f"sql:{profile}", "-n", "WordPress fixture",
                             "-t", "CT,,", "-i", os.environ["PLANNER_TEST_WORDPRESS_CA"]], check=True)
@@ -266,6 +266,19 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             assert vault_matches(True)
             report["checks"]["oldPasswordMigratedToThunderbirdLoginManager"] = True
             fill_wp({"password": "invalid-fixture-password"})
+            if os.environ.get("PLANNER_TEST_WORDPRESS_EXCEPTION"):
+                wait(lambda: wp_status("无法通过 HTTPS 连接 WordPress"))
+                assert planner_dom('d.getElementById("wordpressCertificate").click();return true;') is True
+                def confirm_private_certificate():
+                    return chrome("""for(const w of Services.wm.getEnumerator(null)){
+                      if(!w.location.href.endsWith("exceptionDialog.xhtml")) continue;
+                      const location=w.document.getElementById("locationTextBox");
+                      const confirm=w.document.querySelector("dialog")?.getButton("extra1");
+                      if(!location?.readOnly || location.value!==arguments[0] || confirm?.disabled!==false) return false;
+                      confirm.click(); return true;
+                    }return false;""", [wp["site"]]) is True
+                wait(confirm_private_certificate)
+                report["checks"]["privateWordPressUsesNativeSiteCertificateException"] = True
             try:
                 wait(lambda: wp_status("拒绝了用户名或应用密码"), 12)
             except RuntimeError:
@@ -281,6 +294,24 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             wait(lambda: wp_status("已保存 WordPress 设置"))
             wait(saved_wp)
             report["checks"]["automaticWordPressProbeRejectsAndAcceptsWithoutSaving"] = True
+            assert planner_dom("""d.querySelector('[data-page="plan"]').click();return true;""") is True
+        if args.review_ui:
+            assert planner_dom("""d.querySelector('[data-page="settings"]').click();
+              const f=d.getElementById("settingsForm");
+              if(!f.elements.enabled.checked || f.elements.target.value) return false;
+              f.elements.minimum.value="0.5";
+              d.getElementById("addWindow").click();
+              d.querySelector('[data-bound="start"]').value="08:00";
+              f.requestSubmit(); return true;""") is True
+            wait(lambda: planner_dom("""return d.getElementById("planSettingsStatus").textContent.includes("第 1 个时间段") &&
+              d.querySelector('[data-bound="start"]').value==="08:00";""") is True)
+            assert planner_dom("""d.querySelector('[data-bound="start"]').value="";
+              d.getElementById("settingsForm").requestSubmit();return true;""") is True
+            wait(lambda: planner_dom("""return d.getElementById("planSettingsStatus").textContent.includes("已保存") &&
+              d.getElementById("planSettingsStatus").textContent.includes("选择目标日历") &&
+              !d.querySelector('[data-bound="start"]');""") is True)
+            report["checks"]["planSettingsSaveBeforeCalendarAndWindowsAreConfigured"] = True
+            report["checks"]["incompleteWindowReportsErrorAndKeepsDraft"] = True
             assert planner_dom("""d.querySelector('[data-page="plan"]').click();return true;""") is True
         planner_dom('d.getElementById("native").click(); return true;')
         wait(lambda: planner_dom('return d.getElementById("status").textContent.includes("已复制");'))
@@ -566,6 +597,10 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         except RuntimeError:
             print("REOPEN", planner_dom('return {status:d.getElementById("status")?.textContent,tasks:d.getElementById("tasks")?.textContent};'), flush=True)
             raise
+        if args.review_ui:
+            planner_dom("""d.querySelector('[data-page="settings"]').click();return true;""")
+            wait(lambda: planner_dom("""return d.getElementById("settingsForm").elements.minimum.value==="0.5";""") is True)
+            report["checks"]["savedPlanSettingSurvivesThunderbirdRestart"] = True
         after_restart = event_data()
         assert set(re.findall(r"(?m)^UID:(.+)$", after_restart)) == uid_before
         assert after_restart.count("BEGIN:VALARM") == 2

@@ -16,6 +16,7 @@
   </nav>
   <p id="status" role="status" aria-live="polite"></p>
   <section id="plan">
+    <p id="planError" role="status" class="error" hidden></p>
     <form id="filter">
       <label>筛选 <select id="mode">
         <option value="all">全部</option><option value="open">未完成</option>
@@ -65,9 +66,9 @@
       <fieldset class="grid">
         <legend>排程</legend>
         <label>剩余时间不足时 <select name="policy"><option value="defer">整项顺延</option><option value="split">允许拆分</option><option value="fill">让较短任务补空档</option></select></label>
-        <label>最短分段（分钟） <input name="minimum" type="number" min="1" max="1440" required></label>
+        <label>最短分段（分钟） <input name="minimum" type="number" min="0.016" max="1440" step="any" required></label>
         <label><input name="shortTail" type="checkbox"> 允许不足最短分段的最后一段</label>
-        <label>未填耗时的默认分钟数 <input name="fallback" type="number" min="1" max="1440" placeholder="留空则不排入"></label>
+        <label>未填耗时的默认分钟数 <input name="fallback" type="number" min="0.016" max="1440" step="any" placeholder="留空则不排入"></label>
         <label><input name="avoidBusy" type="checkbox"> 避开日历忙碌时段</label>
         <label><input name="startNext" type="checkbox"> 从下一个可用时间段开始重排</label>
       </fieldset>
@@ -88,11 +89,16 @@
         <label>源任务删除 <select name="deletedSource"><option value="show">保留任务标题并标注</option><option value="hide">仅显示归档事件</option></select></label>
       </fieldset>
       <button type="submit">保存计划设置</button>
+      <p id="planSettingsStatus" role="status" aria-live="polite"></p>
+      <p id="planSyncStatus" role="status" aria-live="polite"></p>
     </form>
     <form id="wordpressForm" class="grid">
       <h2>WordPress 归档</h2>
       <label><input name="enabled" type="checkbox"> 上传归档事件到当天绑定的日记</label>
-      <label>网站地址 <input name="site" type="url" placeholder="https://example.com/"></label>
+      <div class="toolbar">
+        <label>网站地址 <input name="site" type="url" placeholder="https://example.com/"></label>
+        <button type="button" id="wordpressCertificate">添加证书例外…</button>
+      </div>
       <label>用户名 <input name="user" autocomplete="username"></label>
       <label>应用密码 <input name="password" type="password" autocomplete="new-password" aria-describedby="wordpressStatus"></label>
       <label><input name="clearPassword" type="checkbox"> 清除已保存的密码</label>

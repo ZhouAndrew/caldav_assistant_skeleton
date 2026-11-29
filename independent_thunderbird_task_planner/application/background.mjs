@@ -23,6 +23,7 @@ const delivery = { outbox: persisted.outbox || {}, history: state.history };
 let queue = Promise.resolve();
 let upload = Promise.resolve();
 let timer;
+let manualUpdateQueued = false;
 let checkCalendar = false;
 let attemptedSignature = "";
 let retryAfter = 0;
@@ -172,9 +173,14 @@ async function updatePlan(manual = false, restore = false) {
   }
 }
 
-function scheduleUpdate() {
+function scheduleUpdate(manual = false) {
+  manualUpdateQueued ||= manual;
   clearTimeout(timer);
-  timer = setTimeout(() => run(updatePlan).catch(() => {}), 350);
+  timer = setTimeout(() => {
+    const queuedManualUpdate = manualUpdateQueued;
+    manualUpdateQueued = false;
+    run(() => updatePlan(queuedManualUpdate)).catch(() => {});
+  }, 350);
 }
 
 async function model() {
@@ -305,6 +311,12 @@ function scheduleManagedCheck(key) {
 
 browser.runtime.onMessage.addListener((message, sender) => {
   if (message.type !== "planner") return undefined;
+  if (message.action === "wordpressCertificateException") {
+    return Promise.resolve().then(async () => {
+      const origin = new URL(dailyLogEndpoint(message.site.trim())).origin;
+      return { added: await api.addWordPressCertificateException(origin) };
+    }).catch(error => ({ error: error.message || "无法添加证书例外" }));
+  }
   if (message.action === "testWordPress") {
     return wordpressReady.then(async () => ({ status: await testWordPress(wordPressDraft(message.settings, wordpressLogin)) }))
       .catch(error => ({ error: error.message || "WordPress 凭据验证失败" }));
@@ -331,19 +343,25 @@ browser.runtime.onMessage.addListener((message, sender) => {
         break;
       case "settings": {
         const settings = validateSettings(message.settings);
-        if (settings.target && !(await api.calendars()).some(c => c.id === settings.target && c.writable)) {
-          throw Error("请选择可写的目标日历");
+        if (settings.target && settings.target !== state.settings.target &&
+            !(await api.calendars()).some(c => c.id === settings.target && c.writable)) {
+          throw Error("目标日历不可写，请选择其他日历");
         }
         const live = Object.values(state.bindings).some(binding => !state.history[binding.uid] &&
           (!binding.last || binding.last.end > now()));
         if (live && state.plan?.settings.target !== settings.target) {
           throw Error("仍有未结束的计划事件，请保留当前目标日历");
         }
-        state.settings = settings;
-        if (state.plan) state.plan.settings = settings;
-        await persist();
-        await updatePlan(true);
-        break;
+        const plan = state.plan ? { ...state.plan, settings } : undefined;
+        const next = { ...state, settings, ...(plan ? { plan } : {}) };
+        await store.set({ planner: next });
+        const { planner: confirmed } = await store.get("planner");
+        if (JSON.stringify(confirmed?.settings) !== JSON.stringify(settings)) {
+          throw Error("计划设置保存后校验失败，请重试");
+        }
+        Object.assign(state, next);
+        scheduleUpdate(true);
+        return { settings: confirmed.settings };
       }
       case "order":
         await recoverMove();

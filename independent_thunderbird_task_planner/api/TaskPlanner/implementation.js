@@ -59,6 +59,30 @@ function mainWindow() {
   return win;
 }
 
+async function addWordPressCertificateException(site) {
+  const uri = Services.io.newURI(site);
+  if (uri.scheme !== "https" || uri.userPass || uri.pathQueryRef !== "/") {
+    throw Error("证书例外仅适用于当前 WordPress HTTPS 站点");
+  }
+  const params = { location: uri.prePath, prefetchCert: true, exceptionAdded: false };
+  const dialog = mainWindow().openDialog("chrome://pippki/content/exceptionDialog.xhtml", "",
+    "chrome,centerscreen,dependent", params);
+  if (!dialog) throw Error("无法打开 Thunderbird 证书窗口");
+  dialog.addEventListener("load", () => {
+    const location = dialog.document.getElementById("locationTextBox");
+    if (location) location.readOnly = true;
+  }, { once: true });
+  await new Promise(resolve => {
+    function closed(window) {
+      if (window !== dialog) return;
+      Services.obs.removeObserver(closed, "domwindowclosed");
+      resolve();
+    }
+    Services.obs.addObserver(closed, "domwindowclosed");
+  });
+  return params.exceptionAdded;
+}
+
 function calendarById(id) {
   const calendar = cal.manager.getCalendarById(id);
   if (!calendar) throw Error("找不到原日历");
@@ -764,6 +788,7 @@ this.TaskPlanner = class extends ExtensionAPI {
         return login ? { scope: login.username, password: login.password } : null;
       },
       setWordPressLogin: saveWordPressLogin,
+      addWordPressCertificateException,
       setManaged: async keys => { this.managed = new Set(keys); },
       getEvent: async (ref, verify) => {
         const calendar = calendarById(ref.calendarId);

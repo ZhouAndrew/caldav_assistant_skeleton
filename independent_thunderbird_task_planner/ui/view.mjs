@@ -306,7 +306,11 @@ function render() {
   $("applyPlanFilter").hidden = !data.settings.enabled || !data.planFilter || JSON.stringify(data.filter) === JSON.stringify(data.planFilter);
   $("retryPlan").hidden = !data.planError;
   $("restorePlan").hidden = !/外部|其他客户端/.test(data.planError);
-  if (data.planError) show(data.planError, true);
+  $("planError").textContent = data.planError;
+  $("planError").hidden = !data.planError;
+  const syncStatus = $("planSyncStatus");
+  syncStatus.textContent = data.planError ? "日历更新失败。已保存的设置会保留。" + data.planError : "";
+  syncStatus.classList.toggle("error", Boolean(data.planError));
   if (page === "plan") { renderTasks(); renderAgenda(); }
   if (page === "history") renderHistory();
   if (page === "settings" && !savedSettingsLoaded) loadSettings();
@@ -336,7 +340,6 @@ function addWindow(window = { start: "", end: "" }) {
     const label = node("label", title + " ");
     const input = node("input");
     input.type = "time";
-    input.required = true;
     input.value = window[key] === "24:00" ? "00:00" : window[key];
     input.dataset.bound = key;
     label.append(input);
@@ -348,11 +351,15 @@ function addWindow(window = { start: "", end: "" }) {
   row.append(remove);
   $("windows").append(row);
 }
-function loadSettings() {
+function loadSettings(settings = data.settings) {
   const select = settingsForm.elements.target;
   select.replaceChildren(new Option("请选择", ""), ...data.calendars.filter(c => c.writable)
     .map(c => new Option(c.name, c.id)));
-  for (const [key, value] of Object.entries(data.settings)) {
+  if (settings.target && ![...select.options].some(option => option.value === settings.target)) {
+    const name = data.calendars.find(calendar => calendar.id === settings.target)?.name ?? "原目标日历";
+    select.add(new Option(name + "（暂不可写）", settings.target));
+  }
+  for (const [key, value] of Object.entries(settings)) {
     const input = settingsForm.elements[key];
     if (!input) continue;
     if (input.type === "checkbox") input.checked = value;
@@ -361,7 +368,7 @@ function loadSettings() {
     else input.value = value;
   }
   $("windows").replaceChildren();
-  for (const window of data.settings.windows) addWindow(window);
+  for (const window of settings.windows) addWindow(window);
   savedSettingsLoaded = true;
 }
 function loadWordPress() {
@@ -423,24 +430,49 @@ $("restorePlan").onclick = invoke(async () => {
   await refresh();
 });
 $("addWindow").onclick = () => addWindow();
-settingsForm.onsubmit = invoke(async event => {
+function formStatus(id, message, error = false) {
+  $(id).textContent = message;
+  $(id).classList.toggle("error", error);
+}
+for (const [form, status] of [[settingsForm, "planSettingsStatus"], [wordpressForm, "wordpressStatus"]]) {
+  form.addEventListener("invalid", event => {
+    const field = event.target;
+    const label = field.labels?.[0]?.textContent.trim();
+    formStatus(status, [label, field.validationMessage].filter(Boolean).join("。"), true);
+  }, true);
+}
+settingsForm.onsubmit = async event => {
   event.preventDefault();
+  const save = settingsForm.querySelector('button[type="submit"]');
+  if (save.disabled) return;
   const fields = Object.fromEntries(new FormData(settingsForm));
   for (const check of settingsForm.querySelectorAll('input[type="checkbox"]')) fields[check.name] = check.checked;
-  for (const key of ["minimum", "fallback"]) fields[key] = fields[key] === "" ? null : Number(fields[key]) * 60;
+  for (const key of ["minimum", "fallback"]) fields[key] = fields[key] === "" ? null : Math.round(Number(fields[key]) * 60);
   fields.leads = fields.leads.trim().split(/[\s,，、]+/u).map(value =>
-    /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 60 : NaN);
-  fields.windows = [...$("windows").children].map(row => {
+    /^\d+(?:\.\d+)?$/.test(value) ? Math.round(Number(value) * 60) : NaN);
+  fields.windows = [...$("windows").children].flatMap(row => {
     const [start, end] = [...row.querySelectorAll("input")].map(input => input.value);
-    return { start, end: end === "00:00" ? "24:00" : end };
+    return start || end ? [{ start, end: end === "00:00" ? "24:00" : end }] : [];
   });
-  await send("settings", { settings: fields });
-  show("已保存计划设置");
-  await refresh();
-});
+  save.disabled = true;
+  for (const group of settingsForm.querySelectorAll("fieldset")) group.disabled = true;
+  formStatus("planSettingsStatus", "正在保存计划设置…");
+  try {
+    const { settings } = await send("settings", { settings: fields });
+    loadSettings(settings);
+    const pending = settings.enabled && (!settings.target || !settings.windows.length);
+    const message = pending ? "已保存计划设置。选择目标日历并填写可用时段后开始排程。" : "已保存计划设置";
+    formStatus("planSettingsStatus", message);
+    show("已保存计划设置");
+  } catch (error) {
+    formStatus("planSettingsStatus", error.message, true);
+  } finally {
+    for (const group of settingsForm.querySelectorAll("fieldset")) group.disabled = false;
+    save.disabled = false;
+  }
+};
 function wordPressStatus(message, error = false) {
-  $("wordpressStatus").textContent = message;
-  $("wordpressStatus").classList.toggle("error", error);
+  formStatus("wordpressStatus", message, error);
 }
 function readWordPressForm() {
   return { ...Object.fromEntries(new FormData(wordpressForm)),
@@ -488,6 +520,38 @@ wordpressForm.addEventListener("input", event => {
     wordPressProbeTimer = setTimeout(() => verifyWordPress(settings).catch(() => {}), 850);
   }
 });
+$("wordpressCertificate").onclick = async event => {
+  const button = event.currentTarget;
+  const { site } = readWordPressForm();
+  if (!site || !wordpressForm.elements.site.reportValidity()) {
+    wordPressStatus("请先填写 WordPress HTTPS 站点地址", true);
+    return;
+  }
+  const revision = wordPressRevision;
+  clearTimeout(wordPressProbeTimer);
+  button.disabled = true;
+  try {
+    const { added } = await send("wordpressCertificateException", { site });
+    if (revision !== wordPressRevision) return;
+    if (!added) {
+      wordPressStatus("没有添加证书例外");
+      return;
+    }
+    wordPressProbe = null;
+    const settings = readWordPressForm();
+    const hasSavedPassword = data.wordpress.configured && settings.site.trim() === data.wordpress.site &&
+      settings.user.trim() === data.wordpress.user;
+    if (!settings.clearPassword && settings.user && (settings.password || hasSavedPassword)) {
+      await verifyWordPress(settings);
+    } else {
+      wordPressStatus("已为此站点添加证书例外。填写应用密码后将自动验证。");
+    }
+  } catch (error) {
+    if (revision === wordPressRevision) wordPressStatus(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+};
 wordpressForm.onsubmit = async event => {
   event.preventDefault();
   clearTimeout(wordPressProbeTimer);
@@ -497,7 +561,7 @@ wordpressForm.onsubmit = async event => {
   if (save.disabled) return;
   save.disabled = true;
   try {
-    const verified = !settings.clearPassword && (settings.password || settings.enabled)
+    const verified = !settings.clearPassword && settings.password
       ? await verifyWordPress(settings) : "";
     if (revision !== wordPressRevision) return;
     await send("wordpress", { settings });
