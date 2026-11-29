@@ -43,6 +43,25 @@
       <label id="orderLabel">排序号 <input id="orderValue" type="number" min="1" step="1"></label>
       <button type="submit">保存</button><button type="button" id="closeOrder">放弃编辑</button>
     </form>
+    <section id="dayPreview" aria-labelledby="dayPreviewTitle">
+      <div class="toolbar preview-toolbar">
+        <h2 id="dayPreviewTitle">日历预览</h2>
+        <time id="previewDate"></time>
+        <label><input type="checkbox" id="allPreviewEvents"> 显示其他日历事件</label>
+        <button type="button" id="refreshEvents">刷新事件</button>
+        <span id="eventRefreshStatus" role="status" aria-live="polite"></span>
+      </div>
+      <div id="previewAllDay" class="preview-all-day" hidden>
+        <span>全天</span><div id="previewAllDayEvents"></div>
+      </div>
+      <p id="previewEmpty" hidden>当前任务今天没有生成或关联的事件。</p>
+      <div id="previewScroll" class="preview-scroll" tabindex="0" aria-label="今日小时网格">
+        <div id="previewGrid" class="preview-grid">
+          <div id="previewHours" aria-hidden="true"></div>
+          <div id="previewEvents" class="preview-events"></div>
+        </div>
+      </div>
+    </section>
     <div class="table">
       <table><caption>任务</caption><thead><tr>
         <th scope="col" id="orderHeader" aria-sort="ascending"><button type="button" id="sort">排序号 ↑</button></th>
@@ -52,8 +71,6 @@
     <div class="table">
       <table><caption><span class="toolbar">
         <span id="agendaTitle">今日时间表</span>
-        <button type="button" id="refreshEvents">刷新事件</button>
-        <span id="eventRefreshStatus" role="status" aria-live="polite"></span>
       </span></caption><thead><tr>
         <th scope="col">时间</th><th scope="col">类型</th><th scope="col">标题</th><th scope="col">日历</th>
       </tr></thead><tbody id="agenda"></tbody></table>

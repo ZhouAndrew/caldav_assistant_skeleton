@@ -355,6 +355,19 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                   input.focus(); input.value=arguments[0]; input.dispatchEvent(new Event("input",{bubbles:true}));
                   return true;""", [text]) is True
 
+            assert planner_dom("""return d.getElementById("previewEmpty").hidden===false &&
+              d.querySelectorAll("#previewEvents .preview-event").length===0 &&
+              d.getElementById("allPreviewEvents").checked===false;""") is True
+            assert planner_dom("""d.getElementById("allPreviewEvents").click();
+              const boxes=[...d.querySelectorAll("#previewEvents .preview-event")];
+              const first=boxes.find(item=>item.textContent.includes("Fixture meeting 1"));
+              const second=boxes.find(item=>item.textContent.includes("Fixture meeting 2"));
+              return !!first && !!second && first.style.top===second.style.top &&
+                first.style.insetInlineStart!==second.style.insetInlineStart &&
+                d.getElementById("previewHours").children.length===24;""") is True
+            assert planner_dom('d.getElementById("allPreviewEvents").click();return true;') is True
+            report["checks"]["dayPreviewDefaultsToTaskEventsAndPlacesOverlapsSideBySide"] = True
+
             search("Beta")
             wait(lambda: planner_dom("""const rows=[...d.querySelectorAll("#tasks tr[data-key]")];
               return rows.length===1 && rows[0].textContent.includes("Beta");""") is True)
@@ -572,6 +585,9 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         assert "meeting-one" in task_ics and "meeting-two" in task_ics and task_ics.count("RELATED-TO") == 2
         assert "Original user description" in task_ics
         report["checks"]["nativeMultiEventLinks"] = True
+        if args.review_ui:
+            wait(lambda: planner_dom("""const text=d.getElementById("previewEvents").textContent;
+              return text.includes("Fixture meeting 1") && text.includes("Fixture meeting 2");""") is True)
 
         wait(lambda: not editor("return true;"), 15)
         # Exercise links imported without the plug-in's optional iCalendar parameter.
@@ -623,6 +639,10 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             !rows.some(row=>row.textContent.includes("Fixture meeting 1"));"""), 15)
         assert editor('w.document.getElementById("cmd_accept").doCommand();return true;')
         report["checks"]["removeReopenedEventLinkPreservesEventAndOtherRelations"] = True
+        if args.review_ui:
+            wait(lambda: planner_dom("""const text=d.getElementById("previewEvents").textContent;
+              return !text.includes("Fixture meeting 1") && text.includes("Fixture meeting 2");""") is True)
+            report["checks"]["dayPreviewTracksNativeLinkEdits"] = True
 
         local = datetime.now(timezone.utc)
         start_time = (local + timedelta(minutes=5)).strftime("%H:%M")
@@ -701,7 +721,17 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             wait(lambda: planner_dom("""const labels=[...d.querySelectorAll("#agenda tr")].map(row=>row.cells[1]?.textContent);
               return labels.some(label=>label?.includes("日历事件")) &&
                 labels.some(label=>label?.includes("已排程")) && !labels.some(label=>label?.includes("已提醒"));""") is True)
+            wait(lambda: planner_dom("""const rows=[...d.querySelectorAll("#previewEvents .preview-event")];
+              return rows.length===3 && rows.some(row=>row.textContent.trim().startsWith("Alpha")) &&
+                rows.some(row=>row.textContent.trim().startsWith("Beta")) &&
+                rows.some(row=>row.textContent.includes("Fixture meeting 2"));""") is True)
+            assert planner_dom("""const item=[...d.querySelectorAll("#previewEvents .preview-event")].find(row=>
+              row.textContent.startsWith("Beta"));
+              item.scrollIntoView({block:"center"});return true;""") is True
             capture("03-tasks-and-calendar")
+            assert planner_dom("""const item=[...d.querySelectorAll("#previewEvents .preview-event")].find(row=>
+              row.textContent.startsWith("Beta"));
+              item.dispatchEvent(new MouseEvent("dblclick",{bubbles:true}));return true;""") is True
             report["checks"]["timelineShowsExistingAndGeneratedRows"] = True
             def open_scheduled_beta():
                 return planner_dom("""const row=[...d.querySelectorAll("#agenda tr")].find(row=>
@@ -720,6 +750,8 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                   }
                 } return false;""") is True
 
+            wait(close_read_only_beta)
+            report["checks"]["dayPreviewGeneratedCardOpensNativeReadOnlyEvent"] = True
             assert planner_dom("""const row=[...d.querySelectorAll("#agenda tr")].find(row=>
               row.cells[1]?.textContent.includes("已排程") && row.cells[2]?.textContent==="Beta");
               if(!row) return false;
@@ -735,6 +767,9 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             search("Alpha")
             wait(lambda: planner_dom("""const rows=[...d.querySelectorAll("#tasks tr[data-key]")];
               return rows.length===1 && rows[0].textContent.includes("Alpha");""") is True)
+            wait(lambda: planner_dom("""const text=d.getElementById("previewEvents").textContent;
+              return text.includes("Alpha") && !text.includes("Beta") && !text.includes("Fixture meeting 2");""") is True)
+            report["checks"]["dayPreviewFollowsBrowsingFilterWithoutRewritingEvents"] = True
             assert event_data() == original
             assert planner_dom('return !d.getElementById("applyPlanFilter").hidden;') is True
             assert open_scheduled_beta()
@@ -764,6 +799,11 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         import re
         uid_before = set(re.findall(r"(?m)^UID:(.+)$", original))
         dates_before = re.findall(r"(?m)^DTSTART:(.+)$", original)
+        def alpha_preview_position():
+            return planner_dom("""return [...d.querySelectorAll("#previewEvents .preview-event")].find(row=>
+              row.textContent.startsWith("Alpha"))?.style.top || false;""")
+
+        old_preview_position = wait(alpha_preview_position) if args.review_ui else None
         stored = http("GET", "/planner/test/planner-beta.ics")
         http("PUT", "/planner/test/planner-beta.ics", stored.replace(
             "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:735", "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:810"))
@@ -772,6 +812,9 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                        if (value := event_data()) else False, 95)
         assert set(re.findall(r"(?m)^UID:(.+)$", updated)) == uid_before
         report["checks"]["backgroundSourceMutationReusesOriginalEvent"] = True
+        if args.review_ui:
+            wait(lambda: (position := alpha_preview_position()) and position != old_preview_position, 20)
+            report["checks"]["dayPreviewMovesEventAfterServerSideTaskEdit"] = True
         stored = http("GET", "/planner/test/planner-beta.ics")
         http("PUT", "/planner/test/planner-beta.ics", stored.replace("STATUS:NEEDS-ACTION", "STATUS:CANCELLED"))
         chrome("""const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");

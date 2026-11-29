@@ -1,3 +1,5 @@
+import { previewColumns, previewEntries } from "./day-preview.mjs";
+
 const $ = id => document.getElementById(id);
 const settingsForm = $("settingsForm");
 const wordpressForm = $("wordpressForm");
@@ -215,6 +217,120 @@ function renderAgenda() {
     node("li", entry.task.title + (entry.seconds === null ? " · 待补预计耗时" : " · 今日未排入，剩余 " + format(entry.seconds)))));
 }
 
+const hourHeight = 64;
+const minimumMinutes = 17;
+let previewDay;
+let selectedPreview = "";
+
+function previewFormatters(timeZone) {
+  const options = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+  try {
+    return [new Intl.DateTimeFormat(undefined, { ...options, timeZone }),
+      new Intl.DateTimeFormat("en", { ...options, second: "2-digit", timeZone })];
+  } catch {
+    return [new Intl.DateTimeFormat(undefined, options),
+      new Intl.DateTimeFormat("en", { ...options, second: "2-digit" })];
+  }
+}
+
+function renderDayPreview() {
+  const [start, end] = data.dayClock.values;
+  const [time, wall] = previewFormatters(data.dayClock.timeZone);
+  const minutes = stamp => {
+    if (stamp <= start) return 0;
+    if (stamp >= end) return 1440;
+    const parts = wall.formatToParts(stamp * 1000);
+    const value = name => Number(parts.find(part => part.type === name).value);
+    return value("hour") * 60 + value("minute") + value("second") / 60;
+  };
+  const showOther = $("allPreviewEvents").checked;
+  const rows = previewEntries(data, showOther).filter(event => event.start < end && (event.end > start || event.start === start));
+  const allDay = rows.filter(event => event.allDay);
+  const timed = rows.filter(event => !event.allDay).map(event => {
+    const top = Math.min(minutes(event.start), 1440 - minimumMinutes);
+    return { event, top, bottom: Math.max(minutes(event.end), top + minimumMinutes) };
+  }).sort((a, b) => a.top - b.top || b.bottom - a.bottom);
+  const list = $("previewEvents");
+  const allDayList = $("previewAllDayEvents");
+  const focused = document.activeElement?.dataset.previewKey;
+  const date = $("previewDate");
+  date.dateTime = data.day;
+  date.textContent = data.day;
+  $("previewAllDay").hidden = !allDay.length;
+  $("previewEmpty").hidden = Boolean(rows.length);
+  $("previewEmpty").textContent = showOther ? "今天没有日历事件。" : "当前任务今天没有生成或关联的事件。";
+
+  function card(event) {
+    const label = event.preview ? "预计排程" : event.archived ? "已归档" : "";
+    const timing = event.allDay ? "全天" : time.format(event.start * 1000) + "–" + time.format(event.end * 1000);
+    const name = [event.title, timing, label, event.calendarName, event.notice].filter(Boolean).join(" · ");
+    const item = node("button");
+    item.type = "button";
+    item.className = "preview-event";
+    item.classList.toggle("preview-unwritten", Boolean(event.preview));
+    item.dataset.previewKey = event.key;
+    item.title = name;
+    item.setAttribute("aria-label", name);
+    item.setAttribute("aria-pressed", String(selectedPreview === event.key || targetEvent() === event.key));
+    if (event.color && CSS.supports("color", event.color)) item.style.setProperty("--event-color", event.color);
+    item.append(node("span", (event.preview ? "预计 · " : "") + event.title));
+    if (event.alarmCount || event.alarms?.length) {
+      const alarm = node("span", "🔔︎");
+      alarm.className = "preview-alarm";
+      alarm.setAttribute("aria-label", "有提醒");
+      item.append(alarm);
+    }
+    const selectCard = () => {
+      selectedPreview = event.key;
+      for (const current of $("dayPreview").querySelectorAll(".preview-event")) {
+        current.setAttribute("aria-pressed", String(current === item));
+      }
+      const source = data.tasks.find(task => task.key === event.taskKey || task.key === event.source?.key ||
+        (event.source?.calendarId === task.calendarId && event.source.id === task.id &&
+          (event.source.recurrence || "") === task.recurrence));
+      if (source) select(source);
+    };
+    const open = () => send("openItem", { identity: event.open });
+    item.onclick = selectCard;
+    item.ondblclick = invoke(open);
+    item.onkeydown = invoke(e => e.key === "Enter" && open());
+    bindRowMenu(item, () => {
+      selectCard();
+      return { identity: event.open, source: event.source };
+    });
+    return item;
+  }
+
+  allDayList.replaceChildren(...allDay.map(card));
+  list.replaceChildren(...previewColumns(timed).map(({ event, top, bottom, column, columns }) => {
+    const item = card(event);
+    item.style.top = top / 60 * hourHeight + "px";
+    item.style.height = (bottom - top) / 60 * hourHeight + "px";
+    item.style.insetInlineStart = 100 * column / columns + "%";
+    item.style.width = "calc(" + 100 / columns + "% - 2px)";
+    return item;
+  }));
+  if (data.now >= start && data.now < end) {
+    const marker = node("div");
+    marker.className = "preview-now";
+    marker.style.top = minutes(data.now) / 60 * hourHeight + "px";
+    marker.setAttribute("aria-hidden", "true");
+    list.append(marker);
+  }
+  if (previewDay !== data.day) {
+    previewDay = data.day;
+    const hours = Array.from({ length: 24 }, (_, hour) => node("div", String(hour).padStart(2, "0") + ":00"));
+    $("previewHours").replaceChildren(...hours);
+    $("previewGrid").style.setProperty("--hour-height", hourHeight + "px");
+    const anchor = timed.find(row => row.event.key === targetEvent())?.top ?? timed[0]?.top ?? minutes(data.now);
+    $("previewScroll").scrollTop = Math.max(0, (anchor - 45) / 60 * hourHeight);
+  }
+  if (focused) {
+    [...$("dayPreview").querySelectorAll(".preview-event")].find(item =>
+      item.dataset.previewKey === focused)?.focus({ preventScroll: true });
+  }
+}
+
 function targetEvent() {
   try { return decodeURIComponent(location.hash.slice(1)); } catch { return ""; }
 }
@@ -261,7 +377,7 @@ function render() {
   const syncStatus = $("planSyncStatus");
   syncStatus.textContent = data.planError ? "日历更新失败。已保存的设置会保留。" + data.planError : "";
   syncStatus.classList.toggle("error", Boolean(data.planError));
-  if (page === "plan") { renderTasks(); renderAgenda(); }
+  if (page === "plan") { renderTasks(); renderDayPreview(); renderAgenda(); }
   if (page === "history") renderHistory();
   if (page === "settings" && !savedSettingsLoaded) loadSettings();
   if (page === "settings") {
@@ -332,6 +448,7 @@ for (const button of document.querySelectorAll("nav button")) button.onclick = (
   activatePage(button.dataset.page);
   if (data) render();
 };
+$("allPreviewEvents").onchange = () => { if (data) renderDayPreview(); };
 $("filter").onsubmit = event => event.preventDefault();
 $("mode").onchange = invoke(publishFilter);
 $("search").oninput = () => {

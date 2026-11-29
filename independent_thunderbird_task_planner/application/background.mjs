@@ -125,7 +125,7 @@ async function readInputs(day, filter, settings) {
   }));
   const eligible = rows.filter(task => !task.completed && task.status !== "CANCELLED");
   if (filter.descending) eligible.reverse();
-  return { universe, order, rows, tasks: eligible, windows, events: events.filter(event => !event.owner && !Object.values(state.bindings).some(entry =>
+  return { universe, order, rows, tasks: eligible, windows, calendarEvents: events, events: events.filter(event => !event.owner && !Object.values(state.bindings).some(entry =>
       event.calendarId === entry.calendarId && event.id === entry.uid)) };
 }
 
@@ -204,15 +204,18 @@ function scheduleUpdate(manual = false) {
 
 async function model() {
   const { day } = await api.clock("", []);
-  const [inputs, calendars] = await Promise.all([
+  const [inputs, calendars, dayClock] = await Promise.all([
     readInputs(day, state.filter, state.settings),
     api.calendars(),
+    api.clock(day, ["00:00", "24:00"]),
   ]);
+  const calendarEvents = state.filter.calendarIds == null ? inputs.calendarEvents :
+    await api.events({ from: day, to: day, calendarIds: null });
   const planned = scheduleFor(inputs, state.settings, lockedSegments(state, day, now()), now());
   const events = Object.values(state.bindings).filter(value => value.day === day && value.last)
     .map(value => ({ ...value.last, archived: Boolean(state.history[value.uid]), taskKey: value.taskKey, taskRef: value.taskRef,
       notice: value.notice, error: value.error, ordinal: value.ordinal }));
-  return { day, settings: state.settings, filter: state.filter, calendars,
+  return { day, dayClock, now: now(), calendarEvents, settings: state.settings, filter: state.filter, calendars,
     planFilter: state.plan?.filter || null, tasks: inputs.rows, planned, existing: inputs.events, events,
     history: Object.values(state.history).sort((a, b) => b.end - a.end).map(archive => {
       const task = inputs.universe.some(item => item.key === archive.taskKey);
@@ -387,7 +390,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
   if (message.action === "refreshEvents") {
     return queue.then(async () => ({
-      failures: await api.refreshEventCalendars(state.filter.calendarIds, state.settings.target,
+      failures: await api.refreshEventCalendars(null, state.settings.target,
         [...new Set(boundTaskRefs().map(ref => ref.calendarId))]),
     })).catch(error => ({ error: error.message || "无法刷新事件" }));
   }

@@ -27,3 +27,56 @@ tbody tr[tabindex] { cursor: default; }
 [hidden] { display: none !important; }
 
 #tasks input:disabled { pointer-events: none; }
+
+#dayPreview {
+  --preview-border: color-mix(in srgb, CanvasText 24%, Canvas);
+  --preview-gutter: 3.6rem;
+  margin: .85rem 0;
+  border: 1px solid var(--preview-border);
+  background: color-mix(in srgb, CanvasText 4%, Canvas);
+}
+.preview-toolbar { padding: .5rem .65rem; }
+.preview-toolbar h2 { margin: 0; font-size: 1rem; }
+.preview-toolbar time { font-size: .85rem; }
+#previewEmpty { margin: 0; padding: .45rem .65rem; border-top: 1px solid var(--preview-border); }
+.preview-scroll {
+  overflow: auto;
+  height: clamp(13rem, 32vh, 22rem);
+  border-top: 1px solid var(--preview-border);
+}
+.preview-grid, .preview-all-day { display: grid; grid-template-columns: var(--preview-gutter) minmax(0, 1fr); }
+.preview-all-day { border-top: 1px solid var(--preview-border); align-items: start; }
+.preview-all-day > span { padding: .35rem; font-size: .8rem; text-align: end; }
+#previewAllDayEvents { display: flex; flex-wrap: wrap; gap: 2px; padding: 2px; border-inline-start: 1px solid var(--preview-border); }
+#previewHours > div { box-sizing: border-box; height: var(--hour-height); font-size: .8rem; padding: .12rem .4rem; text-align: end; }
+.preview-events {
+  position: relative;
+  overflow: hidden;
+  border-inline-start: 1px solid var(--preview-border);
+  background: repeating-linear-gradient(to bottom, var(--preview-border) 0 1px, transparent 1px var(--hour-height));
+}
+.preview-event {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: .25rem;
+  border: 1px solid color-mix(in srgb, var(--event-color, AccentColor) 75%, CanvasText);
+  border-radius: 3px;
+  padding: 1px .3rem;
+  font-size: .83rem;
+  text-align: start;
+  background: var(--event-color, AccentColor);
+  color: CanvasText;
+  color: contrast-color(var(--event-color, AccentColor));
+  overflow: hidden;
+}
+.preview-events > .preview-event { position: absolute; box-sizing: border-box; }
+.preview-event > span:first-child { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.preview-event[aria-pressed="true"] { background: Highlight; color: HighlightText; border-color: HighlightText; }
+.preview-event:focus-visible { z-index: 1; outline-offset: -2px; }
+.preview-event.preview-unwritten {
+  border: 1px dashed var(--event-color, AccentColor);
+  background: color-mix(in srgb, var(--event-color, AccentColor) 16%, Canvas);
+  color: CanvasText;
+}
+.preview-now { border-top: 1px solid AccentColor; pointer-events: none; position: absolute; inset-inline: 0; }

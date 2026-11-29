@@ -16,6 +16,7 @@ const { CalDavMultigetSyncHandler } = ChromeUtils.importESModule(
 );
 const ESTIMATE = "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS";
 const ORDER = "X-ZHOUANDREW-PLANNER-ORDER";
+const EVENT_RELATION = "X-ZHOUANDREW-PLANNER";
 const OWNER = "X-ZHOUANDREW-PLANNER-BINDING";
 const NOTE = "【计划事件 · 只读】由任务计划插件管理。请保留此标记。如需调整时间，请在插件中修改计划。";
 const FILTERS = ["all", "notstarted", "overdue", "open", "completed", "today",
@@ -136,11 +137,18 @@ function setInteger(item, name, value) {
   else throw Error("请输入正整数");
 }
 
+function taggedEventRelation(relation) {
+  return String(relation.getParameter(EVENT_RELATION)).toUpperCase() === "TRUE";
+}
+
 function taskView(item) {
   const ref = identity(item);
   return { ...ref, key: key(ref), title: item.title || "(无标题)", status: item.status || "",
     completed: item.isCompleted, completedAt: seconds(item.completedDate), created: seconds(item.creationDate), due: seconds(item.dueDate),
     start: seconds(item.entryDate), percent: item.percentComplete,
+    eventIds: item.getRelations().filter(relation =>
+      taggedEventRelation(relation) || String(relation.relType).toUpperCase() === "SIBLING")
+      .map(relation => relation.relId).filter(Boolean),
     estimate: intProperty(item, ESTIMATE), order: intProperty(item, ORDER),
     calendarName: item.calendar.name, readOnly: !cal.acl.isCalendarWritable(item.calendar) ||
       !cal.acl.userCanModifyItem(item) };
@@ -497,12 +505,10 @@ function installEditor(win, owner) {
   const originalEventRelations = new Set();
   const pendingEventRelations = new Map();
   const unlinked = new Set();
-  const RELATION = "X-ZHOUANDREW-PLANNER";
-  const tagged = relation => String(relation.getParameter(RELATION)).toUpperCase() === "TRUE";
-  const isEventRelation = relation => tagged(relation) || originalEventRelations.has(relation.icalString);
+  const isEventRelation = relation => taggedEventRelation(relation) || originalEventRelations.has(relation.icalString);
   for (const relation of item.getRelations()) {
     const id = relation.relId;
-    if (tagged(relation)) {
+    if (taggedEventRelation(relation)) {
       links.set(id, { id, title: id });
     } else if (String(relation.relType).toUpperCase() === "SIBLING") {
       const candidates = pendingEventRelations.get(id) || [];
@@ -663,7 +669,7 @@ function installEditor(win, owner) {
         const relation = new CalRelation();
         relation.relId = event.id;
         relation.relType = "SIBLING";
-        relation.setParameter(RELATION, "TRUE");
+        relation.setParameter(EVENT_RELATION, "TRUE");
         edited.addRelation(relation);
       }
     }
@@ -905,7 +911,7 @@ this.TaskPlanner = class extends ExtensionAPI {
   isManaged(item) {
     if (!item) return false;
     if (typeof item.isEvent === "function") {
-      return item.isEvent() && (this.managed.has(key(identity(item))) || Boolean(item.getProperty(OWNER)) ||
+      return item.isEvent() && ((item.calendar && this.managed.has(key(identity(item)))) || Boolean(item.getProperty(OWNER)) ||
         String(item.getProperty("DESCRIPTION") || "").split(/\r?\n/).includes(NOTE));
     }
     return this.managed.has(item.key) || Boolean(item.owner) || item.note?.split(/\r?\n/).includes(NOTE);
@@ -1049,10 +1055,9 @@ this.TaskPlanner = class extends ExtensionAPI {
       const wrapper = async function (transaction, ...args) {
         const locked = [transaction.item, transaction.oldItem].find(item => extension.isManaged(item));
         if (locked) {
-          const value = key(identity(locked));
-          if (Services.prompt.confirm(mainWindow(), "计划事件 · 只读",
+          if (locked.calendar && Services.prompt.confirm(mainWindow(), "计划事件 · 只读",
               "此事件由任务计划插件管理。是否打开对应计划？")) {
-            for (const fire of extension.navigation) fire.async(value).catch(() => {});
+            for (const fire of extension.navigation) fire.async(key(identity(locked))).catch(() => {});
           }
           throw Components.Exception("计划事件为只读", Cr.NS_ERROR_ABORT);
         }
@@ -1084,7 +1089,7 @@ this.TaskPlanner = class extends ExtensionAPI {
     return { TaskPlanner: {
       activate: async () => this.activate(),
       calendars: async () => calendars().map(c => ({
-        id: c.id, name: c.name, writable: cal.acl.isCalendarWritable(c) &&
+        id: c.id, name: c.name, color: c.getProperty("color") || "", writable: cal.acl.isCalendarWritable(c) &&
           cal.acl.userCanAddItemsToCalendar(c) && c.getProperty("capabilities.events.supported") !== false,
       })),
       nativeFilter: async () => {
@@ -1105,7 +1110,7 @@ this.TaskPlanner = class extends ExtensionAPI {
           if (midnight) value.day++;
           return seconds(value);
         });
-        return { day: today, values };
+        return { day: today, values, timeZone: cal.dtz.defaultTimezone.tzid };
       },
       tasks, events, refreshEventCalendars, refreshTaskSources,
       getTask: async ref => {
