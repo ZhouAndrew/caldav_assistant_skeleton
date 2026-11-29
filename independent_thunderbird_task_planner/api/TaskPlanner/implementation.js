@@ -699,6 +699,16 @@ const priorityChoices = [[0, "none"], [9, "low"], [5, "normal"], [1, "high"]];
 const postponeChoices = [["PT1H", "1hour"], ["P1D", "1day"], ["P1W", "1week"]];
 const rowPopups = new WeakMap();
 
+function mayCut(item) {
+  return cal.acl.isCalendarWritable(item.calendar) && cal.acl.userCanDeleteItemsFromCalendar(item.calendar);
+}
+
+const conversionCommands = {
+  "convert-message": "calendarMailButtonDNDObserver",
+  "convert-event": "calendarCalendarButtonDNDObserver",
+  "convert-task": "calendarTaskButtonDNDObserver",
+};
+
 function mayEdit(item) {
   return cal.acl.isCalendarWritable(item.calendar) && cal.acl.userCanModifyItem(item) &&
     !(item.calendar.supportsScheduling && item.calendar.getSchedulingSupport().isInvitation(item));
@@ -754,12 +764,13 @@ async function openRowPopup(win, item, options, managed) {
   const task = item.isTodo();
   const editable = !managed && mayEdit(item);
   add(popup, "open", task ? "calendar-context-open-task" : "calendar-context-open-event");
-  if (managed) {
-    if (options.hasSource) add(popup, "source", "打开源任务", { l10n: false });
-  } else {
-    if (!task) add(popup, "edit", "calendar-item-context-menu-modify-menuitem", { disabled: !editable });
-    separator();
-    add(popup, "copy", "calendar-context-copy");
+  if (managed && options.hasSource) add(popup, "source", "打开源任务", { l10n: false });
+  if (!managed && !task) add(popup, "edit", "calendar-item-context-menu-modify-menuitem", { disabled: !editable });
+  separator();
+  add(popup, "cut", "calendar-context-cut", { disabled: managed || !mayCut(item) });
+  add(popup, "copy", "calendar-context-copy");
+  add(popup, "paste", "calendar-context-paste", { disabled: !win.canPaste() });
+  if (!managed) {
     if (task) {
       separator();
       add(popup, "toggle", "calendar-task-mark-completed", { disabled: !editable, checked: item.isCompleted });
@@ -776,6 +787,13 @@ async function openRowPopup(win, item, options, managed) {
         add(postpone, "postpone:" + duration, "calendar-context-postpone-" + label);
       }
     }
+  }
+  separator();
+  const conversion = submenu("calendar-context-convert-menu");
+  add(conversion, "convert-message", "calendar-context-convert-to-message");
+  add(conversion, task ? "convert-event" : "convert-task",
+    task ? "calendar-context-convert-to-event" : "calendar-context-convert-to-task");
+  if (!managed) {
     separator();
     add(popup, "delete", task ? "calendar-context-delete-task" : "calendar-context-delete-event", {
       disabled: !editable || !cal.acl.userCanDeleteItemsFromCalendar(item.calendar),
@@ -810,9 +828,26 @@ async function executeRowCommand(win, ref, item, command, managed) {
     else win.openEventDialogForViewing(item, null);
     return;
   }
+  if (command === "copy" || Object.hasOwn(conversionCommands, command)) {
+    // A duplicate of a planner event must not inherit its ownership or reminders.
+    const source = managed ? item.clone() : item;
+    if (managed) {
+      source.deleteProperty(OWNER);
+      const description = String(source.getProperty("DESCRIPTION") || "");
+      source.setProperty("DESCRIPTION", description.split(/\r?\n/).filter(line => line !== NOTE).join("\n"));
+      source.clearAlarms();
+    }
+    if (command === "copy") win.copyToClipboard([source]);
+    else if (command === "convert-task" ? item.isEvent() : command !== "convert-event" || item.isTodo()) {
+      await win[conversionCommands[command]].onDropItems([source]);
+    } else throw Error("此项目不支持所选转换");
+    return;
+  }
   if (managed) throw Error("计划事件只能查看");
-  if (command === "copy") {
-    win.copyToClipboard([item]);
+  if (command === "cut") {
+    if (!mayCut(item)) throw Error("任务或事件不可剪切");
+    online(item.calendar);
+    win.cutToClipboard([item]);
     return;
   }
   const calendar = item.calendar;
@@ -1087,9 +1122,15 @@ this.TaskPlanner = class extends ExtensionAPI {
         return openRowPopup(mainWindow(), item, options, this.isManaged(item));
       },
       rowMenuCommand: async (ref, command) => {
+        const win = mainWindow();
+        if (command === "paste") {
+          if (!win.canPaste()) throw Error("剪贴板没有可粘贴的日历项目，或当前没有可写日历");
+          win.pasteFromClipboard();
+          return;
+        }
         const item = await findItem(calendarById(ref.calendarId), ref);
         if (!item) throw Error("找不到此任务或事件");
-        await executeRowCommand(mainWindow(), ref, item, command, this.isManaged(item));
+        await executeRowCommand(win, ref, item, command, this.isManaged(item));
       },
       openItem: async ref => {
         const item = await findItem(calendarById(ref.calendarId), ref);

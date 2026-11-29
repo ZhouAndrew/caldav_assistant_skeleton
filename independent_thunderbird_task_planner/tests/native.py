@@ -411,6 +411,84 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         wait(lambda: "X-ZHOUANDREW-PLANNER-ORDER:2" in http("GET", "/planner/test/planner-alpha.ics") and
              "X-ZHOUANDREW-PLANNER-ORDER:1" in http("GET", "/planner/test/planner-beta.ics"), 40)
         report["checks"]["moveAndServerReadback"] = True
+        if args.review_ui:
+            def open_menu(table, title):
+                return planner_dom("""const row=[...d.querySelectorAll(arguments[0])].find(r=>r.textContent.includes(arguments[1]));
+                  if(!row)return false;
+                  row.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2}));return true;""",
+                  [table, title]) is True
+
+            def menu_command(action):
+                return native_menu("""const option=item(""" + json.dumps(action) + """);
+                  if(!option || option.disabled)return false;
+                  option.dispatchEvent(new w.Event("command",{bubbles:true}));return true;""") is True
+
+            assert open_menu("#tasks tr[data-key]", "Alpha")
+            wait(lambda: native_menu("""return !!item("cut") && !!item("copy") && !!item("paste") &&
+              !!item("convert-message") && !!item("convert-event");""") is True, 10)
+            assert menu_command("convert-event")
+
+            def close_conversion(is_event, title):
+                return chrome("""for(const w of Services.wm.getEnumerator(null)){
+                  const args=w.arguments?.[0], entry=args?.calendarEvent;
+                  if(w.location.href.endsWith("calendar-event-dialog.xhtml") && args.mode==="new" &&
+                     entry?.isEvent()===arguments[0] && entry.title===arguments[1]){
+                    w.close();return true;
+                  }
+                }return false;""", [is_event, title]) is True
+
+            wait(lambda: close_conversion(True, "Alpha"), 15)
+            assert open_menu("#agenda tr", "Fixture meeting 1")
+            wait(lambda: menu_command("convert-task"), 10)
+            wait(lambda: close_conversion(False, "Fixture meeting 1"), 15)
+            report["checks"]["rowMenusOpenNativeConversionEditors"] = True
+
+            chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+              Services.prefs.setBoolPref("calendar.paste.intoSelectedCalendar",true);
+              const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+              cal.view.getCompositeCalendar(w).defaultCalendar=cal.manager.getCalendarById("planner-test");""")
+            fixture_path = "/planner/test/clipboard-fixture.ics"
+            http("PUT", fixture_path, http("GET", "/planner/test/meeting-one.ics")
+                 .replace("UID:meeting-one", "UID:clipboard-fixture")
+                 .replace("SUMMARY:Fixture meeting 1", "SUMMARY:Clipboard fixture"))
+            chrome("""const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+              cal.manager.getCalendarById("planner-test").refresh();""")
+            wait(lambda: open_menu("#agenda tr", "Clipboard fixture"), 20)
+            wait(lambda: menu_command("cut"), 10)
+
+            def clipboard_original_deleted():
+                import urllib.error
+                try:
+                    client.switch_to_alert().accept()
+                except Exception:
+                    pass
+                try:
+                    http("GET", fixture_path)
+                except urllib.error.HTTPError as error:
+                    if error.code == 404:
+                        return True
+                    raise
+                return False
+
+            wait(clipboard_original_deleted, 20)
+            assert open_menu("#agenda tr", "Fixture meeting 1")
+            wait(lambda: menu_command("paste"), 10)
+
+            def pasted_item():
+                from xml.etree import ElementTree as xml
+                listing = xml.fromstring(http("REPORT", "/planner/test/", """<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:prop><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR">
+                  <C:comp-filter name="VEVENT"/></C:comp-filter></C:filter></C:calendar-query>""", "application/xml"))
+                for row in listing.iter("{DAV:}response"):
+                    data = row.find(".//{urn:ietf:params:xml:ns:caldav}calendar-data")
+                    if data is not None and "SUMMARY:Clipboard fixture" in (data.text or ""):
+                        return row.findtext("{DAV:}href")
+                return False
+
+            pasted_path = wait(pasted_item, 20)
+            assert pasted_path != fixture_path
+            http("DELETE", pasted_path)
+            report["checks"]["rowMenusCutAndPasteThroughNativeClipboardAndCalDAV"] = True
         planner_dom('d.querySelector("#tasks tr[data-key]").click(); d.getElementById("openTask").click(); return true;')
 
         def editor(js):
@@ -603,7 +681,8 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
               if(!row) return false;
               row.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2}));
               return row.getAttribute("aria-selected")==="true";""") is True
-            wait(lambda: native_menu("""if(!item("open") || !item("source") || item("delete") || item("edit"))return false;
+            wait(lambda: native_menu("""if(!item("open") || !item("source") || item("delete") || item("edit") ||
+                !item("cut")?.disabled || !item("paste") || !item("convert-task"))return false;
               item("open").dispatchEvent(new w.Event("command",{bubbles:true}));return true;""") is True, 10)
             wait(close_read_only_beta)
             report["checks"]["scheduledEventContextMenuOpensNativeReadOnlyEvent"] = True
