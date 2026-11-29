@@ -120,6 +120,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             "calendar.registry.planner-test.cache.enabled": True, "calendar.list.sortOrder": "planner-test",
             "calendar.timezone.local": "UTC",
             "calendar.dialogs.new.enabled": False,
+            "network.proxy.type": 0,
         }
         (profile / "user.js").write_text("\n".join(
             f"user_pref({json.dumps(key)}, {json.dumps(value)});" for key, value in prefs.items()))
@@ -178,10 +179,13 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             assert installed is True, installed
         install_package(Path(args.previous_xpi).resolve() if wp else xpi)
         report["checks"]["install"] = True
-        chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
-          w.document.getElementById("tabmail").openTab("tasks",{}); w.calSwitchToTaskMode();""")
-        wait(lambda: chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
-          return w.document.getElementById("calendar-task-tree")?.mTaskArray?.length >= 2;"""), 45)
+        def show_native_tasks():
+            chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+              w.document.getElementById("tabmail").openTab("tasks",{}); w.calSwitchToTaskMode();""")
+            wait(lambda: chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+              return w.document.getElementById("calendar-task-tree")?.mTaskArray?.length >= 2;"""), 45)
+
+        show_native_tasks()
         def open_planner():
             return chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
               const button=[...w.document.querySelectorAll('[extension]')].find(b=>
@@ -233,6 +237,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             tb.terminate()
             tb.wait(10)
             client, tb = start()
+            show_native_tasks()
             wait(open_planner, 30)
             wait(lambda: planner_dom('return d.querySelectorAll("#tasks tr[data-key]").length === 2;') is True)
             wp_settings()
@@ -539,6 +544,8 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         if args.review_ui:
             capture("04-archive-after-restart")
         if wp:
+            wait(lambda: planner_dom('return d.getElementById("archives").textContent.includes("已上传");') is True)
+            report["checks"]["archiveUploadedWithPasswordFromThunderbirdLoginManager"] = True
             wp_settings()
             wait(saved_wp)
             assert vault_matches(True)
