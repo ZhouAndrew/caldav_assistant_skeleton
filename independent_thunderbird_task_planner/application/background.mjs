@@ -185,7 +185,7 @@ async function model() {
   ]);
   const planned = scheduleFor(inputs, state.settings, lockedSegments(state, day, now()), now());
   const events = Object.values(state.bindings).filter(value => value.day === day && value.last)
-    .map(value => ({ ...value.last, archived: Boolean(state.history[value.uid]), taskKey: value.taskKey,
+    .map(value => ({ ...value.last, archived: Boolean(state.history[value.uid]), taskKey: value.taskKey, taskRef: value.taskRef,
       notice: value.notice, error: value.error, ordinal: value.ordinal }));
   return { day, settings: state.settings, filter: state.filter, calendars,
     planFilter: state.plan?.filter || null, tasks: inputs.rows, planned, existing: inputs.events, events,

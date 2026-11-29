@@ -313,8 +313,29 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                 && !d.getElementById("up").disabled && d.getElementById("down").disabled;""") is True
             report["checks"]["searchIndependentFromNativeTasksAndEmptyState"] = True
             report["checks"]["keyboardSelectsTaskAndUpdatesMoveButtons"] = True
-        planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]"); rows[1].click();
-          d.getElementById("up").click(); return true;""")
+        if args.review_ui:
+            assert planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]");
+              const menu=d.getElementById("rowMenu");
+              rows[0].focus();
+              rows[0].dispatchEvent(new KeyboardEvent("keydown",{key:"F10",shiftKey:true,bubbles:true,cancelable:true}));
+              if (!menu.matches(":popover-open") || d.activeElement.textContent!=="打开任务") return false;
+              d.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true,cancelable:true}));
+              if (d.activeElement.textContent!=="编辑排序号") return false;
+              d.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true,cancelable:true}));
+              if (menu.matches(":popover-open") || d.activeElement!==rows[0]) return false;
+              rows[1].dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,
+                button:2, clientX:innerWidth-1, clientY:innerHeight-1}));
+              const bounds=menu.getBoundingClientRect();
+              const buttons=[...menu.querySelectorAll("button")];
+              const up=buttons.find(button=>button.textContent==="上移");
+              const down=buttons.find(button=>button.textContent==="下移");
+              if (!menu.matches(":popover-open") || bounds.right>innerWidth || bounds.bottom>innerHeight ||
+                  rows[1].getAttribute("aria-selected")!=="true" || up.disabled || !down.disabled) return false;
+              up.click(); return !menu.matches(":popover-open");""") is True
+            report["checks"]["taskContextMenuSelectsRowAndSupportsKeyboard"] = True
+        else:
+            planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]"); rows[1].click();
+              d.getElementById("up").click(); return true;""")
         wait(lambda: "X-ZHOUANDREW-PLANNER-ORDER:2" in http("GET", "/planner/test/planner-alpha.ics") and
              "X-ZHOUANDREW-PLANNER-ORDER:1" in http("GET", "/planner/test/planner-beta.ics"), 40)
         report["checks"]["moveAndServerReadback"] = True
@@ -459,6 +480,17 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                   }
                 } return false;""") is True
 
+            assert planner_dom("""const row=[...d.querySelectorAll("#agenda tr")].find(row=>
+              row.cells[1]?.textContent.includes("已排程") && row.cells[2]?.textContent==="Beta");
+              if(!row) return false;
+              row.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2}));
+              const menu=d.getElementById("rowMenu");
+              const items=[...menu.querySelectorAll("button")];
+              if (!menu.matches(":popover-open") || row.getAttribute("aria-selected")!=="true" ||
+                  items.map(item=>item.textContent).join()!=="查看只读事件,打开源任务") return false;
+              items[0].click(); return !menu.matches(":popover-open");""") is True
+            wait(close_read_only_beta)
+            report["checks"]["scheduledEventContextMenuOpensNativeReadOnlyEvent"] = True
             assert open_scheduled_beta()
             wait(close_read_only_beta)
             search("Alpha")
