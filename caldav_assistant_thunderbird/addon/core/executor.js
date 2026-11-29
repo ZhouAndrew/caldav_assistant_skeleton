@@ -103,21 +103,54 @@
     }
     return committed;
   }
-  function run(action,reference,selectionAtClick) {
-    const result = queue.then(()=>execute(action,reference,selectionAtClick));
+  async function saveTaskPlanning(reference, previous, estimateMinutes, eventSelection) {
+    const {calendarId, id, recurrenceId = ""} = reference;
+    const api = browser.ThunderbirdCalDAV;
+    let relatedEvent = previous.relatedEvent;
+    if (eventSelection === null) {
+      relatedEvent = null;
+    } else if (eventSelection) {
+      const event = await api.getEvent(eventSelection.calendarId, eventSelection.id);
+      relatedEvent = {uid: event.id, title: event.title};
+    }
+    const task = await api.getTask(calendarId, id, recurrenceId, true);
+    const description = task.description || "";
+    const current = AssistantActionPlan.readTaskPlanning(description);
+    if (JSON.stringify(current) !== JSON.stringify(previous)) {
+      throw new Error("任务规划已在别处更新，请重新打开后再编辑。");
+    }
+    const updated = AssistantActionPlan.writeTaskPlanning(description, {
+      v: 1, estimateMinutes, relatedEvent,
+    });
+    if (updated === description) return current;
+    await api.updateTask(calendarId, id, {
+      description: updated,
+      expectedDescription: description,
+    }, recurrenceId);
+    const actual = await api.getTask(calendarId, id, recurrenceId, true);
+    if (AssistantActionPlan.identity(actual) !== AssistantActionPlan.identity(reference) ||
+        actual.description !== updated) {
+      throw new Error("CalDAV 回读结果与保存内容不一致，请重新打开任务核对。");
+    }
+    return AssistantActionPlan.readTaskPlanning(actual.description);
+  }
+
+  function enqueue(operation) {
+    const result = queue.then(operation);
     queue = result.catch(()=>{});
     return result;
+  }
+
+  function run(action,reference,selectionAtClick) {
+    return enqueue(() => execute(action, reference, selectionAtClick));
   }
   globalThis.AssistantExecutor = Object.freeze({
     start:(reference,selection)=>run("start",reference,selection),
     stop:()=>run("stop",null,null),
     complete:()=>run("complete",null,null),
     cancel:()=>run("cancel",null,null),
-    reconcileFinishedCurrentWork:()=>runReconciliation(),
+    reconcileFinishedCurrentWork: () => enqueue(reconcileFinishedWorkNow),
+    saveTaskPlanning: (reference, previous, estimateMinutes, eventSelection) =>
+      enqueue(() => saveTaskPlanning(reference, previous, estimateMinutes, eventSelection)),
   });
-  function runReconciliation() {
-    const result = queue.then(()=>reconcileFinishedWorkNow());
-    queue = result.catch(()=>{});
-    return result;
-  }
 })();
