@@ -39,3 +39,27 @@ const formatted={...active,description:active.description!.replace('{\"version\"
 const stoppedFormatted=AssistantActionPlan.planWorkAction('stop',key,formatted,'2026-10-05T00:02:00Z','unused');
 assert(AssistantActionPlan.sessions(stoppedFormatted.expected.description)[0]?.end!==null,'close server-formatted session');
 rejects(()=>AssistantActionPlan.planWorkAction('pause' as AssistantActionPlan.Action,key,active,'2026-10-05T00:02:00Z','unused'));
+
+const planning: AssistantActionPlan.TaskPlanning = {
+  v: 1, estimateMinutes: 25, relatedEvent: {uid: 'event-123', title: 'Review, part 2'},
+};
+const originalDescription = task.description!;
+const plannedDescription = AssistantActionPlan.writeTaskPlanning(originalDescription, planning);
+assert(plannedDescription.startsWith(originalDescription + '\n\n'), 'preserve original description');
+assert(AssistantActionPlan.readTaskPlanning(plannedDescription).relatedEvent?.uid === 'event-123', 'round-trip event');
+assert(AssistantActionPlan.readTaskPlanning(plannedDescription.replace('User text', 'Edited on phone')).estimateMinutes === 25, 'native body edit');
+const plannedStart = AssistantActionPlan.planWorkAction(
+  'start', null, {...task, description: plannedDescription}, '2026-10-05T00:00:00Z', 'planned'
+);
+assert(plannedStart.expected.description.endsWith(plannedDescription.slice(originalDescription.length)), 'keep planning footer last');
+const plannedStop = AssistantActionPlan.planWorkAction(
+  'stop', key, {...task, ...plannedStart.expected}, '2026-10-05T00:02:00Z', 'unused'
+);
+const noPlanning = AssistantActionPlan.writeTaskPlanning(
+  plannedStop.expected.description, {v: 1, estimateMinutes: null, relatedEvent: null}
+);
+assert(AssistantActionPlan.sessions(noPlanning)[0]?.result === 'stop', 'clearing planning preserves session history');
+assert(!noPlanning.includes('[CALDAV-ASSISTANT]'), 'clearing both fields removes footer');
+rejects(() => AssistantActionPlan.writeTaskPlanning(plannedDescription.replace('"v":1', '"v":2'), planning));
+rejects(() => AssistantActionPlan.writeTaskPlanning(plannedDescription.replace(/\[CALDAV-ASSISTANT\].*/, ''), planning));
+rejects(() => AssistantActionPlan.writeTaskPlanning(originalDescription, {...planning, estimateMinutes: 1.5}));
