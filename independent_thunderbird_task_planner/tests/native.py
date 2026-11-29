@@ -18,6 +18,7 @@ parser.add_argument("--thunderbird", required=True)
 parser.add_argument("--xpi", required=True)
 parser.add_argument("--report", required=True)
 parser.add_argument("--check-alarm", action="store_true")
+parser.add_argument("--review-ui", action="store_true")
 args = parser.parse_args()
 ADDON = "independent-task-planner@zhouandrew.addons.thunderbird.net"
 xpi = Path(args.xpi).resolve()
@@ -189,6 +190,34 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         planner_dom('d.getElementById("native").click(); return true;')
         wait(lambda: planner_dom('return d.getElementById("status").textContent.includes("已复制");'))
         report["checks"]["manualFilterSync"] = True
+        if args.review_ui:
+            from PIL import ImageGrab
+
+            def capture(name):
+                ImageGrab.grab().save(results.with_name(name + ".png"))
+
+            def search(text):
+                assert planner_dom("""const input=d.getElementById("search");
+                  input.focus(); input.value=arguments[0]; input.dispatchEvent(new Event("input",{bubbles:true}));
+                  return true;""", [text]) is True
+
+            search("Beta")
+            wait(lambda: planner_dom("""const rows=[...d.querySelectorAll("#tasks tr[data-key]")];
+              return rows.length===1 && rows[0].textContent.includes("Beta");""") is True)
+            assert chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+              return w.document.getElementById("calendar-task-tree").mTaskArray.length >= 2;""") is True
+            search("no matching task")
+            wait(lambda: planner_dom('return d.getElementById("tasks").textContent.includes("没有符合当前条件的任务");') is True)
+            capture("01-search-empty")
+            search("")
+            wait(lambda: planner_dom('return d.querySelectorAll("#tasks tr[data-key]").length === 2;') is True)
+            assert planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]");
+              rows[0].focus();
+              rows[0].dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true,cancelable:true}));
+              return d.activeElement===rows[1] && rows[1].getAttribute("aria-selected")==="true"
+                && !d.getElementById("up").disabled && d.getElementById("down").disabled;""") is True
+            report["checks"]["searchIndependentFromNativeTasksAndEmptyState"] = True
+            report["checks"]["keyboardSelectsTaskAndUpdatesMoveButtons"] = True
         planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]"); rows[1].click();
           d.getElementById("up").click(); return true;""")
         wait(lambda: "X-ZHOUANDREW-PLANNER-ORDER:2" in http("GET", "/planner/test/planner-alpha.ics") and
@@ -310,6 +339,24 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                         if (body := event_data()) else False, 55)
         assert original.count("TRIGGER:-PT1M") == 2
         report["checks"]["defaultEventCreationWithMultipleAlarms"] = True
+        if args.review_ui:
+            capture("02-reminder-settings")
+            assert planner_dom("""d.querySelector('[data-page="plan"]').click();return true;""") is True
+            wait(lambda: planner_dom("""const labels=[...d.querySelectorAll("#agenda tr")].map(row=>row.cells[1]?.textContent);
+              return labels.some(label=>label?.includes("日历事件")) &&
+                labels.some(label=>label?.includes("已提醒"));""") is True)
+            capture("03-tasks-and-calendar")
+            report["checks"]["timelineShowsExistingAndGeneratedRows"] = True
+            report["observations"] = {"generatedRowBeforeAlarm": planner_dom("""return [...d.querySelectorAll("#agenda tr")]
+                .map(row=>row.cells[1]?.textContent).find(label=>label?.includes("已提醒"));""")}
+            search("Alpha")
+            wait(lambda: planner_dom("""const rows=[...d.querySelectorAll("#tasks tr[data-key]")];
+              return rows.length===1 && rows[0].textContent.includes("Alpha");""") is True)
+            assert event_data() == original
+            assert planner_dom('return !d.getElementById("applyPlanFilter").hidden;') is True
+            search("")
+            wait(lambda: planner_dom('return d.querySelectorAll("#tasks tr[data-key]").length === 2;') is True)
+            report["checks"]["browsingFilterDoesNotRewriteGeneratedEvents"] = True
         import re
         uid_before = set(re.findall(r"(?m)^UID:(.+)$", original))
         dates_before = re.findall(r"(?m)^DTSTART:(.+)$", original)
@@ -379,6 +426,8 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         planner_dom("""d.querySelector('[data-page="history"]').click();return true;""")
         wait(lambda: planner_dom('return d.getElementById("archives")?.textContent.includes("已取消");'))
         report["checks"]["archiveAvailableAfterRestart"] = True
+        if args.review_ui:
+            capture("04-archive-after-restart")
         if args.check_alarm:
             chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
               const alarm=Cc["@mozilla.org/calendar/alarm-service;1"].getService(Ci.calIAlarmService);
