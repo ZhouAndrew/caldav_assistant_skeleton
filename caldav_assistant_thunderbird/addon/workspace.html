@@ -51,6 +51,25 @@
           <button id="cancel-confirm-no">返回</button>
         </div>
       </div>
+      <button id="open-task-planning" type="button" disabled>编辑任务规划</button>
+      <form id="task-planning" hidden>
+        <h3 id="planning-title"></h3>
+        <p>
+          <label for="planning-estimate">预计耗时（分钟）</label>
+          <input id="planning-estimate" type="number" min="1" step="1">
+        </p>
+        <p>
+          <label for="planning-date">从此日期查找一周内的日历事件</label>
+          <input id="planning-date" type="date">
+          <button id="planning-search" type="button">查找事件</button>
+        </p>
+        <p>
+          <label for="planning-event">关联事件</label>
+          <select id="planning-event"></select>
+        </p>
+        <button type="submit">保存规划</button>
+        <button id="close-task-planning" type="button">关闭</button>
+      </form>
     </section>
     <section class="card">
       <h2>快速追加</h2>
