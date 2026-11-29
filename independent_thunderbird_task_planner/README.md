@@ -1,0 +1,33 @@
+# Thunderbird Task Planner
+
+独立 Thunderbird 插件。设计见 [任务计划插件设计](../docs/independent-thunderbird-task-planner-design.md)。
+
+在 Thunderbird 153.1 中加载 XPI 后，从扩展菜单打开「任务计划」。普通任务编辑窗口的「规划」页签用于预计耗时与关联事件。插件任务列表保存自己的筛选条件，可手动读取原生任务页的筛选。排序号单独编辑，上移和下移交换相邻可见任务的排序号。
+
+在插件设置里填写今日可用时间段。启用日历提醒并选择可写目标日历后，插件自动同步计划事件。计划事件的描述带有只读便条，Thunderbird 插件的原生事务接口阻止手工修改。其他客户端的日历权限由各自的服务端和客户端控制。历史快照独立保留。
+
+## WordPress
+
+安装提供的 LauncherOnOS Daily Log REST 1.0.0，按它的说明绑定当天文章。用具备 diary read 和 append capability 的账号与应用密码，在插件设置填写 HTTPS 站点根地址。账户配置保存在当前 Thunderbird 扩展配置中。
+
+上传使用 `GET /wp-json/launcheronos/v1/daily-log/today` 取得日期和文章 ID，再使用同一路径 POST。归档 ID 是稳定的幂等键，重试保留第一次读到的文章绑定。WordPress 的 API 只接受站点当天的数据。跨日归档保留为待处理，可在「历史」查看错误。WordPress 连接或权限错误由独立队列处理。
+
+## 构建和验证
+
+```sh
+npm ci
+npm test
+npm run package
+```
+
+每次打包都生成唯一的 XPI 文件名、包内构建标识和 SHA-256 文件。
+
+安装真实 Thunderbird，准备 Python 的 Radicale 和 Marionette 驱动，再用空白配置执行：
+
+```sh
+python tests/native.py --thunderbird /path/to/thunderbird --xpi /path/to/package.xpi --report /tmp/planner-report.json
+```
+
+测试使用独立的临时 Thunderbird 配置和本地日历数据。WordPress 单元测试覆盖接口契约、跨日和重绑拒写，以及请求已经提交但响应丢失后的去重重试。
+
+可用真实的隔离 WordPress 环境执行 `node tests/wordpress-live.mjs`。测试环境须安装 LauncherOnOS Daily Log REST 1.0.0 并绑定当天的测试文章。通过 `PLANNER_TEST_WORDPRESS` 传入包含 `fixture: true`、`site`、`user`、`password` 的 JSON。测试会向绑定的文章写入一条可识别的记录并回读。

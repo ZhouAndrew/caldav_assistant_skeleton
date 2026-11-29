@@ -1,0 +1,217 @@
+[
+  {
+    "namespace": "TaskPlanner",
+    "functions": [
+      {
+        "name": "activate",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "calendars",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "nativeFilter",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "clock",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "day",
+            "type": "string"
+          },
+          {
+            "name": "times",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "name": "tasks",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "query",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          }
+        ]
+      },
+      {
+        "name": "events",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "query",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          }
+        ]
+      },
+      {
+        "name": "getTask",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "identity",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          }
+        ]
+      },
+      {
+        "name": "setOrder",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "identity",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          },
+          {
+            "name": "value",
+            "type": "any"
+          },
+          {
+            "name": "expected",
+            "type": "any"
+          }
+        ]
+      },
+      {
+        "name": "openItem",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "identity",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          }
+        ]
+      },
+      {
+        "name": "setManaged",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "keys",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "name": "getEvent",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "identity",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          },
+          {
+            "name": "authoritative",
+            "type": "boolean"
+          }
+        ]
+      },
+      {
+        "name": "writeEvent",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "item",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          },
+          {
+            "name": "expected",
+            "type": "any"
+          }
+        ]
+      },
+      {
+        "name": "deleteEvent",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "identity",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          },
+          {
+            "name": "expected",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          }
+        ]
+      }
+    ],
+    "events": [
+      {
+        "name": "onChanged",
+        "type": "function",
+        "parameters": [
+          {
+            "name": "change",
+            "type": "object",
+            "additionalProperties": {
+              "type": "any"
+            }
+          }
+        ]
+      },
+      {
+        "name": "onOpenPlan",
+        "type": "function",
+        "parameters": [
+          {
+            "name": "key",
+            "type": "string"
+          }
+        ]
+      }
+    ]
+  }
+]

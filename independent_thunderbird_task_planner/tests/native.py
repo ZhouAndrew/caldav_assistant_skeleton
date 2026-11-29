@@ -1,0 +1,343 @@
+"""Interact with the packaged XPI in a disposable Thunderbird/Radicale profile."""
+import argparse
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from marionette_driver.marionette import Marionette
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--thunderbird", required=True)
+parser.add_argument("--xpi", required=True)
+parser.add_argument("--report", required=True)
+args = parser.parse_args()
+ADDON = "independent-task-planner@zhouandrew.addons.thunderbird.net"
+xpi = Path(args.xpi).resolve()
+report = {"sha256": hashlib.sha256(xpi.read_bytes()).hexdigest(), "checks": {}}
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+processes = []
+log_files = []
+
+
+def wait(action, timeout=30):
+    end = time.monotonic() + timeout
+    failure = None
+    while time.monotonic() < end:
+        try:
+            result = action()
+            if result:
+                return result
+        except Exception as error:
+            failure = error
+        time.sleep(0.25)
+    raise RuntimeError(f"Timed out: {failure}")
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def launch(command, path, env=None):
+    log = path.open("w")
+    log_files.append(log)
+    process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env)
+    processes.append(process)
+    return process
+
+
+with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
+    root = Path(work)
+    server_port, automation_port = port(), port()
+    base = f"http://127.0.0.1:{server_port}"
+
+    def http(method, path, body=None, mime="text/calendar"):
+        request = urllib.request.Request(base + path, data=body.encode() if body else None,
+                                         method=method, headers={"Content-Type": mime, "Depth": "1",
+                                             "Authorization": "Basic cGxhbm5lcjp0ZXN0"})
+        with opener.open(request, timeout=8) as response:
+            return response.read().decode()
+
+    rights = root / "rights"
+    rights.write_text("[all]\nuser = .*\ncollection = .*\npermissions = RrWw\n")
+    config = root / "radicale.conf"
+    config.write_text(f"[server]\nhosts = 127.0.0.1:{server_port}\n[auth]\ntype = none\n"
+                      f"[rights]\ntype = from_file\nfile = {rights}\n"
+                      f"[storage]\nfilesystem_folder = {root / 'calendar'}\n")
+    results = Path(args.report).resolve()
+    results.parent.mkdir(parents=True, exist_ok=True)
+    client = None
+    try:
+        import importlib.metadata
+        report["radicale"] = importlib.metadata.version("radicale")
+        launch([os.sys.executable, "-m", "radicale", "--config", str(config)],
+               results.with_name("radicale.log"))
+        wait(lambda: http("GET", "/"))
+        http("MKCALENDAR", "/planner/test/", """<C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+          <D:set><D:prop><D:displayname>Planner test</D:displayname>
+          <C:supported-calendar-component-set><C:comp name="VTODO"/><C:comp name="VEVENT"/>
+          </C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>""", "application/xml")
+        for uid, title, estimate in [("planner-alpha", "Alpha", 600), ("planner-beta", "Beta", 300)]:
+            http("PUT", f"/planner/test/{uid}.ics", "\r\n".join([
+                "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Planner integration test//EN", "BEGIN:VTODO",
+                f"UID:{uid}", "DTSTAMP:20260101T000000Z", "CREATED:20260101T000000Z", f"SUMMARY:{title}",
+                "STATUS:NEEDS-ACTION", "DESCRIPTION:Original user description",
+                f"X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:{estimate}", "END:VTODO", "END:VCALENDAR", "",
+            ]))
+        fixture_day = datetime.now(timezone.utc).strftime("%Y%m%d")
+        for uid, title in [("meeting-one", "Fixture meeting 1"), ("meeting-two", "Fixture meeting 2")]:
+            http("PUT", f"/planner/test/{uid}.ics", "\r\n".join([
+                "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Planner integration test//EN", "BEGIN:VEVENT",
+                f"UID:{uid}", f"DTSTAMP:{fixture_day}T000000Z", f"SUMMARY:{title}",
+                f"DTSTART:{fixture_day}T080000Z", f"DTEND:{fixture_day}T081000Z",
+                "TRANSP:TRANSPARENT", "END:VEVENT", "END:VCALENDAR", "",
+            ]))
+        profile = root / "profile"
+        profile.mkdir()
+        prefs = {
+            "marionette.enabled": True, "marionette.port": automation_port, "app.update.enabled": False,
+            "mail.provider.suppress_dialog_on_startup": True, "mail.shell.checkDefaultClient": False,
+            "browser.shell.checkDefaultBrowser": False, "xpinstall.signatures.required": False,
+            "extensions.autoDisableScopes": 0, "extensions.enabledScopes": 15, "mailnews.start_page.enabled": False,
+            "calendar.registry.planner-test.name": "Planner test", "calendar.registry.planner-test.type": "caldav",
+            "calendar.registry.planner-test.uri": base.replace("http://", "http://planner:test@") + "/planner/test/",
+            "calendar.registry.planner-test.calendar-main-in-composite": True,
+            "calendar.registry.planner-test.calendar-main-default": True,
+            "calendar.registry.planner-test.cache.enabled": True, "calendar.list.sortOrder": "planner-test",
+            "calendar.timezone.local": "UTC",
+        }
+        (profile / "user.js").write_text("\n".join(
+            f"user_pref({json.dumps(key)}, {json.dumps(value)});" for key, value in prefs.items()))
+        env = {**os.environ, "MOZ_DISABLE_CONTENT_SANDBOX": "1", "MOZ_DISABLE_RDD_SANDBOX": "1", "TZ": "UTC"}
+        if not env.get("DISPLAY"):
+            env["MOZ_HEADLESS"] = "1"
+
+        def start():
+            process = launch([args.thunderbird, "-no-remote", "-profile", str(profile),
+                              "--marionette", "--remote-allow-system-access"],
+                             results.with_name(f"thunderbird-{len(processes)}.log"), env)
+
+            def connect():
+                if process.poll() is not None:
+                    raise RuntimeError(f"Thunderbird exited: {process.returncode}")
+                with socket.create_connection(("127.0.0.1", automation_port), timeout=0.5):
+                    return True
+            wait(connect, 40)
+            session = Marionette(host="127.0.0.1", port=automation_port)
+            session.start_session()
+            session.set_context("chrome")
+            session.timeout.script = 20
+            return session, process
+
+        client, tb = start()
+
+        def chrome(js, params=None, asynchronous=False):
+            callback = client.execute_async_script if asynchronous else client.execute_script
+            return callback(js, script_args=params or [])
+
+        def planner_dom(js, params=None):
+            return chrome("""const done=arguments[arguments.length-1];
+              const tabs=Services.wm.getMostRecentWindow("mail:3pane").document.getElementById("tabmail");
+              const matched=browser=>browser?.currentURI?.spec.includes("/ui/index.html");
+              const browser=matched(tabs.selectedBrowser) ? tabs.selectedBrowser
+                : tabs.tabInfo.find(t=>matched(t.browser))?.browser;
+              const actor=browser?.browsingContext.currentWindowGlobal?.getActor("MarionetteCommands");
+              if(!actor){done(false);return;}
+              actor.executeScript("const d=document;"+arguments[0],arguments[1],{timeout:10000})
+                .then(done,e=>done({error:String(e)}));
+              """, [js, params or []], True)
+
+        report["thunderbird"] = chrome("return Services.appinfo.version;")
+        install = chrome("""const done=arguments[arguments.length-1];
+          (async()=>{ const {AddonManager}=ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
+          const f=Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile); f.initWithPath(arguments[0]);
+          const i=await AddonManager.getInstallForFile(f); await i.install();
+          const a=await AddonManager.getAddonByID(arguments[1]); done(a?.isActive || i.error);
+          })().catch(e=>done(String(e)));""", [str(xpi), ADDON], True)
+        assert install is True, install
+        report["checks"]["install"] = True
+        chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+          w.document.getElementById("tabmail").openTab("tasks",{}); w.calSwitchToTaskMode();""")
+        wait(lambda: chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+          return w.document.getElementById("calendar-task-tree")?.mTaskArray?.length >= 2;"""), 45)
+        def open_planner():
+            return chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+              const button=[...w.document.querySelectorAll('[extension]')].find(b=>
+                b.getAttribute("extension") === arguments[0] && b.getBoundingClientRect().width);
+              if(!button) return false;
+              button.click(); return true;""", [ADDON])
+
+        if wait(open_planner, 15):
+            report["checks"]["toolbarEntry"] = True
+        try:
+            wait(lambda: planner_dom('return d.querySelectorAll("#tasks tr[data-key]").length === 2;'), 45)
+        except RuntimeError:
+            print("UI", planner_dom('return {url:d.URL, status:d.getElementById("status")?.textContent, tasks:d.getElementById("tasks")?.textContent};'), flush=True)
+            print("TABS", chrome('const w=Services.wm.getMostRecentWindow("mail:3pane");return w.document.getElementById("tabmail").tabInfo.map(t=>[t.mode.name,t.browser?.currentURI?.spec, t.browser?.contentDocument?.URL]);'), flush=True)
+            print("CONSOLE", chrome('return Services.console.getMessageArray().slice(-30).map(m=>m.message||"");'), flush=True)
+            raise
+        report["checks"]["nativeTasksInPlanner"] = True
+        planner_dom('d.getElementById("native").click(); return true;')
+        wait(lambda: planner_dom('return d.getElementById("status").textContent.includes("已复制");'))
+        report["checks"]["manualFilterSync"] = True
+        planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]"); rows[1].click();
+          d.getElementById("up").click(); return true;""")
+        wait(lambda: "X-ZHOUANDREW-PLANNER-ORDER:2" in http("GET", "/planner/test/planner-alpha.ics") and
+             "X-ZHOUANDREW-PLANNER-ORDER:1" in http("GET", "/planner/test/planner-beta.ics"), 40)
+        report["checks"]["moveAndServerReadback"] = True
+        planner_dom('d.querySelector("#tasks tr[data-key]").click(); d.getElementById("openTask").click(); return true;')
+
+        def editor(js):
+            return chrome("""for (const w of Services.wm.getEnumerator(null)) {
+              const frames=w.document.querySelectorAll("iframe, browser");
+              for (const frame of frames) { const d=frame.contentDocument;
+              if (d?.getElementById("task-planner-tab")) { """ + js + """ } }
+              } return false;""")
+
+        try:
+            wait(lambda: editor('return true;'), 20)
+        except RuntimeError:
+            print("EDITOR", chrome('''return [...Services.wm.getEnumerator(null)].map(w=>[w.location.href,
+                [...w.document.querySelectorAll("iframe, browser")].map(f=>[f.id,f.contentDocument?.URL,
+                f.contentWindow?.calendarItem?.title])]);'''), flush=True)
+            print("STATUS", planner_dom('return d.getElementById("status")?.textContent;'), flush=True)
+            print("CONSOLE", chrome('return Services.console.getMessageArray().slice(-25).map(m=>m.message||"");'), flush=True)
+            raise
+        assert editor("""const tab=d.getElementById("task-planner-tab");
+          tab.parentNode.selectedItem=tab;
+          const inputs=tab.parentNode.parentNode.querySelectorAll("tabpanel input[type=number]");
+          const inputs2=[...inputs].filter(node=>node.max==="59" || node.min==="0");
+          inputs2[0].value="12";inputs2[1].value="15";
+          inputs2[1].dispatchEvent(new d.defaultView.Event("input",{bubbles:true}));
+          [...d.querySelectorAll("button")].find(button=>button.textContent==="添加事件").click();
+          return true;""")
+        wait(lambda: editor('return d.querySelectorAll("tabpanel input[type=checkbox]").length >= 2;'))
+        assert editor("""const checks=[...d.querySelectorAll("tabpanel input[type=checkbox]")].filter(input=>
+            input.parentNode.textContent.includes("Fixture meeting"));
+          if(checks.length!==2)return false;
+          for(const check of checks)check.click();
+          [...d.querySelectorAll("button")].find(button=>button.textContent==="添加 2 项").click();
+          d.defaultView.onCommandSave(true); return true;""")
+        wait(lambda: "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:735" in http("GET", "/planner/test/planner-beta.ics"), 40)
+        report["checks"]["nativePlanningTabAndSeconds"] = True
+        task_ics = http("GET", "/planner/test/planner-beta.ics")
+        assert "meeting-one" in task_ics and "meeting-two" in task_ics and task_ics.count("RELATED-TO") == 2
+        assert "Original user description" in task_ics
+        report["checks"]["nativeMultiEventLinks"] = True
+
+        local = datetime.now(timezone.utc)
+        start_time = (local + timedelta(minutes=3)).strftime("%H:%M")
+        end_time = (local + timedelta(minutes=32)).strftime("%H:%M")
+        if start_time >= end_time:
+            raise RuntimeError("Run schedule acceptance away from midnight")
+        planner_dom("""d.querySelector('[data-page="settings"]').click(); d.getElementById("addWindow").click();
+          const f=d.getElementById("settingsForm"); f.elements.enabled.checked=true;
+          const options=[...f.elements.target.options]; f.elements.target.value=options.find(o=>o.value==="planner-test").value;
+          d.querySelector('[data-bound="start"]').value=arguments[0];
+          d.querySelector('[data-bound="end"]').value=arguments[1]; f.requestSubmit(); return true;""", [start_time, end_time])
+        query = """<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-data/></D:prop>
+          <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"/></C:comp-filter></C:filter></C:calendar-query>"""
+
+        def event_data():
+            from xml.etree import ElementTree as xml
+            root = xml.fromstring(http("REPORT", "/planner/test/", query, "application/xml"))
+            return "\n".join(data.text for data in root.iter("{urn:ietf:params:xml:ns:caldav}calendar-data")
+                             if data.text and "X-ZHOUANDREW-PLANNER-BINDING" in data.text)
+
+        original = wait(lambda: (body if body.count("BEGIN:VEVENT") == 2 and body.count("BEGIN:VALARM") == 2 else False)
+                        if (body := event_data()) else False, 55)
+        report["checks"]["nativePlannedEventsWithAlarms"] = True
+        import re
+        uid_before = set(re.findall(r"(?m)^UID:(.+)$", original))
+        dates_before = re.findall(r"(?m)^DTSTART:(.+)$", original)
+        stored = http("GET", "/planner/test/planner-beta.ics")
+        http("PUT", "/planner/test/planner-beta.ics", stored.replace(
+            "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:735", "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:810"))
+        chrome("""const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+          cal.manager.getCalendarById("planner-test").refresh();""")
+        updated = wait(lambda: (value if re.findall(r"(?m)^DTSTART:(.+)$", value) != dates_before else False)
+                       if (value := event_data()) else False, 55)
+        assert set(re.findall(r"(?m)^UID:(.+)$", updated)) == uid_before
+        report["checks"]["sourceMutationUpdatesSameEvent"] = True
+        stored = http("GET", "/planner/test/planner-beta.ics")
+        http("PUT", "/planner/test/planner-beta.ics", stored.replace("STATUS:NEEDS-ACTION", "STATUS:CANCELLED"))
+        chrome("""const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+          cal.manager.getCalendarById("planner-test").refresh();""")
+        wait(lambda: "STATUS:CANCELLED" in event_data() and event_data().count("BEGIN:VALARM") == 1, 55)
+        report["checks"]["cancelRemovesAlarm"] = True
+
+        chrome("""const ids=arguments[0], w=Services.wm.getMostRecentWindow("mail:3pane");
+          const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+          w.__plannerGuardResult=[];
+          Promise.all(ids.map(id=>cal.manager.getCalendarById("planner-test").getItem(id))).then(async events=>{
+            const item=events.find(event=>event && event.status!=="CANCELLED");
+            const reject=async (action,newItem)=>{
+              try { await w.doTransaction(action,newItem,item.calendar,item,null); return false; }
+              catch(error){ return error.result===Cr.NS_ERROR_ABORT; }
+            };
+            const changed=item.clone(); changed.title="Attempted edit";
+            w.__plannerGuardResult.push(await reject("modify",changed));
+            w.__plannerGuardResult.push(await reject("delete",item));
+          }).catch(e=>{w.__plannerGuardResult=["error",String(e)];});
+          return true;""", [[uid.strip() for uid in uid_before]])
+
+        def lock_results():
+            from marionette_driver.errors import NoAlertPresentException
+            try:
+                client.switch_to_alert().dismiss()
+            except NoAlertPresentException:
+                pass
+            return chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+              return w.__plannerGuardResult?.length===2 ? w.__plannerGuardResult : false;""")
+
+        locked = wait(lock_results, 20)
+        assert locked == [True, True], locked
+        assert "Attempted edit" not in event_data()
+        report["checks"]["nativeEditAndDeleteProtected"] = True
+
+        saved_filter = planner_dom('return d.getElementById("mode").value;')
+        client.delete_session()
+        client = None
+        tb.terminate()
+        tb.wait(10)
+        client, tb = start()
+        wait(open_planner, 30)
+        try:
+            wait(lambda: planner_dom(
+                'return d.getElementById("mode").value===arguments[0] && d.getElementById("tasks").textContent.includes("Alpha");',
+                [saved_filter]), 35)
+        except RuntimeError:
+            print("REOPEN", planner_dom('return {status:d.getElementById("status")?.textContent,tasks:d.getElementById("tasks")?.textContent};'), flush=True)
+            raise
+        after_restart = event_data()
+        assert set(re.findall(r"(?m)^UID:(.+)$", after_restart)) == uid_before
+        assert after_restart.count("BEGIN:VALARM") == 1
+        report["checks"]["restartPreservesEventBindings"] = True
+        planner_dom("""d.querySelector('[data-page="history"]').click();return true;""")
+        wait(lambda: planner_dom('return d.getElementById("archives")?.textContent.includes("已取消");'))
+        report["checks"]["archiveAvailableAfterRestart"] = True
+    finally:
+        if client:
+            try:
+                client.delete_session()
+            except Exception:
+                pass
+        for process in reversed(processes):
+            process.terminate()
+        for process in reversed(processes):
+            try:
+                process.wait(5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        for log in log_files:
+            log.close()
+        results.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        print(json.dumps(report, ensure_ascii=False), flush=True)

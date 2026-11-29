@@ -1,0 +1,74 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { assignOrder, makeSchedule } from "../generated/planner.js";
+import { validateSettings } from "../application/settings.mjs";
+import { archiveElapsed, reconcile } from "../application/reconcile.mjs";
+
+const task = (key, estimate, created = 0, order = null) => ({
+  key, title: key, estimate, created, order, calendarId: "source", id: key, recurrence: "",
+});
+const options = { policy: "defer", minimum: 600, shortTail: true, fallback: null, now: 0, startNext: false };
+const windows = [{ start: 0, end: 1200 }, { start: 1800, end: 6000 }];
+
+test("default serials are global, chronological and skip explicit numbers", () => {
+  const order = assignOrder([task("later", 1, 6), task("manual", 1, 8, 2),
+    task("earlier", 1, 2), task("unknown", 1, null)], { unknown: 8 });
+  assert.deepEqual(Object.fromEntries(order), { earlier: 1, later: 3, manual: 2, unknown: 4 });
+});
+
+test("defer, split and fill produce different deterministic schedules", () => {
+  const tasks = [task("A", 2700), task("B", 600), task("Missing", null)];
+  const defer = makeSchedule(tasks, windows, [], [], options);
+  assert.deepEqual(defer.segments.map(row => [row.taskKey, row.start]), [["A", 1800], ["B", 4500]]);
+  assert.deepEqual(defer.unscheduled.map(row => row.task.key), ["Missing"]);
+  const split = makeSchedule(tasks, windows, [], [], { ...options, policy: "split" });
+  assert.deepEqual(split.segments.map(row => [row.taskKey, row.start, row.end, row.ordinal]),
+    [["A", 0, 1200, 1], ["A", 1800, 3300, 2], ["B", 3300, 3900, 1]]);
+  const fill = makeSchedule(tasks, windows, [], [], { ...options, policy: "fill" });
+  assert.deepEqual(fill.segments.map(row => row.taskKey), ["B", "A"]);
+});
+
+test("keeps started splits and covers the remainder after busy periods", () => {
+  const result = makeSchedule([task("A", 2500)], windows, [{ start: 1800, end: 2400 }],
+    [{ taskKey: "A", title: "A", start: 0, end: 1200, ordinal: 1 }], { ...options, now: 1300 });
+  assert.deepEqual(result.segments.map(row => [row.start, row.end, row.ordinal]), [[2400, 3700, 2]]);
+});
+
+test("short tail can be retained or moved, and overlapping plan windows fail", () => {
+  const split = makeSchedule([task("A", 1500)], windows, [], [], { ...options, policy: "split", shortTail: false });
+  assert.deepEqual(split.segments.map(row => row.end - row.start), [900, 600]);
+  assert.throws(() => validateSettings({ windows: [{ start: "09:00", end: "12:00" }, { start: "10:00", end: "13:00" }] }), /重叠/);
+});
+
+test("rescheduling keeps the UID, cancellation disarms the event, history stays immutable", async () => {
+  const state = { bindings: {}, history: {} };
+  const events = new Map();
+  const api = {
+    getEvent: async ref => events.get(ref.id) || null,
+    writeEvent: async data => {
+      const saved = { ...data, revision: crypto.randomUUID(), note: "【计划事件 · 只读】" };
+      events.set(data.id, saved);
+      return saved;
+    },
+    getTask: async () => null,
+    setManaged: async () => {},
+  };
+  const plan = { day: "2026-11-29", settings: { ...options, target: "target", lead: 0, retry: "auto",
+    reminders: "every", surplus: "cancel", external: "ask", avoidBusy: true } };
+  const persist = async () => {};
+  const run = tasks => reconcile({ api, state, plan,
+    input: { tasks, events: [], windows: [{ start: 1800, end: 7200 }] }, now: 100, persist });
+  await run([task("A", 900), task("B", 900)]);
+  const [first, second] = Object.keys(state.bindings);
+  assert.equal(events.get(second).start, 2700);
+  await run([task("A", 1000), task("B", 900)]);
+  assert.deepEqual([...events.keys()], [first, second]);
+  assert.equal(events.get(second).start, 2800);
+  await run([task("B", 900)]);
+  assert.equal(events.get(first).status, "CANCELLED");
+  assert.equal(events.get(first).alarm, null);
+  const history = JSON.stringify(state.history[first]);
+  await archiveElapsed({ api, state, now: 10000, persist });
+  assert.equal(JSON.stringify(state.history[first]), history);
+  assert.equal(state.history[second].status, "CONFIRMED");
+});

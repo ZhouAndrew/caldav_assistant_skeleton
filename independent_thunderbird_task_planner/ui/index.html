@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>任务计划</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>任务计划</h1>
+  <nav aria-label="页面">
+    <button type="button" data-page="plan" aria-current="page">今日计划</button>
+    <button type="button" data-page="settings">设置</button>
+    <button type="button" data-page="history">历史</button>
+  </nav>
+  <p id="status" role="status" aria-live="polite"></p>
+  <section id="plan">
+    <form id="filter">
+      <label>筛选 <select id="mode">
+        <option value="all">全部</option><option value="open">未完成</option>
+        <option value="notstarted">未开始</option><option value="completed">已完成</option>
+        <option value="overdue">已逾期</option><option value="today">今天</option>
+        <option value="throughcurrent">截至现在</option><option value="throughtoday">截至今天</option>
+        <option value="throughsevendays">未来七天</option><option value="thisCalendarMonth">本月</option>
+        <option value="future">未来</option><option value="current">当前</option><option value="currentview">当前日历视图</option>
+      </select></label>
+      <label>搜索 <input id="search" type="search" autocomplete="off"></label>
+      <details><summary>日历</summary><div id="filterCalendars"></div></details>
+      <button type="button" id="native">从 Thunderbird 同步</button>
+      <button type="button" id="applyPlanFilter" hidden>将当前筛选用于今日提醒</button>
+    </form>
+    <div class="toolbar">
+      <button type="button" id="up" disabled>上移</button>
+      <button type="button" id="down" disabled>下移</button>
+      <button type="button" id="openTask" disabled>打开任务</button>
+      <button type="button" id="orderEdit" disabled>编辑排序号</button>
+      <button type="button" id="retryPlan" hidden>重试日历更新</button>
+      <button type="button" id="restorePlan" hidden>恢复计划值</button>
+    </div>
+    <form id="orderForm" hidden>
+      <label id="orderLabel">排序号 <input id="orderValue" type="number" min="1" step="1"></label>
+      <button type="submit">保存</button><button type="button" id="closeOrder">放弃编辑</button>
+    </form>
+    <div class="table">
+      <table><caption>任务</caption><thead><tr>
+        <th scope="col" id="orderHeader" aria-sort="ascending"><button type="button" id="sort">排序号 ↑</button></th>
+        <th scope="col">标题</th><th scope="col">状态</th><th scope="col">预计耗时</th><th scope="col">日历</th>
+      </tr></thead><tbody id="tasks"></tbody></table>
+    </div>
+    <div class="table">
+      <table><caption id="agendaTitle">今日时间表</caption><thead><tr>
+        <th scope="col">时间</th><th scope="col">类型</th><th scope="col">标题</th><th scope="col">日历</th>
+      </tr></thead><tbody id="agenda"></tbody></table>
+    </div>
+    <ul id="unscheduled"></ul>
+  </section>
+  <section id="settings" hidden>
+    <form id="settingsForm">
+      <fieldset>
+        <legend>可用时段</legend>
+        <div id="windows"></div>
+        <button type="button" id="addWindow">添加时间段</button>
+      </fieldset>
+      <fieldset class="grid">
+        <legend>排程</legend>
+        <label>剩余时间不足时 <select name="policy"><option value="defer">整项顺延</option><option value="split">允许拆分</option><option value="fill">让较短任务补空档</option></select></label>
+        <label>最短分段（分钟） <input name="minimum" type="number" min="1" max="1440" required></label>
+        <label><input name="shortTail" type="checkbox"> 允许不足最短分段的最后一段</label>
+        <label>未填耗时的默认分钟数 <input name="fallback" type="number" min="1" max="1440" placeholder="留空则不排入"></label>
+        <label><input name="avoidBusy" type="checkbox"> 避开日历忙碌时段</label>
+        <label><input name="startNext" type="checkbox"> 从下一个可用时间段开始重排</label>
+      </fieldset>
+      <fieldset class="grid">
+        <legend>日历与提醒</legend>
+        <label><input name="enabled" type="checkbox"> 创建计划日历事件并提醒</label>
+        <label>目标日历 <select name="target"></select></label>
+        <label>提前（分钟） <input name="lead" type="number" min="0" max="1440" required></label>
+        <label>拆分任务提醒 <select name="reminders"><option value="every">每一段</option><option value="first">仅第一段</option></select></label>
+      </fieldset>
+      <fieldset class="grid">
+        <legend>事件保护与归档</legend>
+        <label>多出的未开始分段 <select name="surplus"><option value="cancel">取消并移除提醒</option><option value="delete">删除</option></select></label>
+        <label>部分写入失败 <select name="retry"><option value="auto">核对后自动重试</option><option value="manual">提示手动重试</option></select></label>
+        <label>只读便条缺失 <select name="missingNote"><option value="restore">补回未归档事件便条</option><option value="warn">提示</option></select></label>
+        <label>外部改动 <select name="external"><option value="ask">提示确认</option><option value="restore">恢复已确认的计划</option></select></label>
+        <label>源任务删除 <select name="deletedSource"><option value="show">保留任务标题并标注</option><option value="hide">仅显示归档事件</option></select></label>
+      </fieldset>
+      <button type="submit">保存计划设置</button>
+    </form>
+    <form id="wordpressForm" class="grid">
+      <h2>WordPress 归档</h2>
+      <label><input name="enabled" type="checkbox"> 上传归档事件到当天绑定的日记</label>
+      <label>网站地址 <input name="site" type="url" placeholder="https://example.com/"></label>
+      <label>用户名 <input name="user" autocomplete="username"></label>
+      <label>应用密码 <input name="password" type="password" autocomplete="new-password"></label>
+      <label><input name="clearPassword" type="checkbox"> 清除已保存的密码</label>
+      <div><button type="submit">保存 WordPress 设置</button> <button type="button" id="retryWordPress">重试待上传记录</button></div>
+    </form>
+  </section>
+  <section id="history" hidden>
+    <div class="table"><table><caption>已归档的计划事件</caption><thead><tr>
+      <th scope="col">日期</th><th scope="col">时间</th><th scope="col">标题</th><th scope="col">归档原因</th><th scope="col">WordPress</th>
+    </tr></thead><tbody id="archives"></tbody></table></div>
+  </section>
+</main>
+<script type="module" src="view.mjs"></script>
+</body>
+</html>

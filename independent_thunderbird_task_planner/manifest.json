@@ -1,0 +1,18 @@
+{
+  "manifest_version": 2,
+  "name": "Thunderbird Task Planner",
+  "description": "Schedule native Thunderbird tasks and synchronize the plan with calendar reminders.",
+  "version": "0.1.0",
+  "browser_specific_settings": {"gecko": {
+    "id": "independent-task-planner@zhouandrew.addons.thunderbird.net",
+    "strict_min_version": "153.1.0",
+    "strict_max_version": "153.1.*"
+  }},
+  "browser_action": {"default_title": "Task Planner", "allowed_spaces": ["mail", "tasks", "calendar"]},
+  "background": {"page": "application/background.html"},
+  "permissions": ["storage", "alarms", "https://*/*"],
+  "experiment_apis": {"TaskPlanner": {
+    "schema": "api/TaskPlanner/schema.json",
+    "parent": {"scopes": ["addon_parent"], "paths": [["TaskPlanner"]], "script": "api/TaskPlanner/implementation.js"}
+  }}
+}
