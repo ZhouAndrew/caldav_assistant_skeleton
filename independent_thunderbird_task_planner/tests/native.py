@@ -226,13 +226,64 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
           if(checks.length!==2)return false;
           for(const check of checks)check.click();
           [...d.querySelectorAll("button")].find(button=>button.textContent==="添加 2 项").click();
-          d.defaultView.onCommandSave(true); return true;""")
+          w.document.getElementById("cmd_accept").doCommand(); return true;""")
         wait(lambda: "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:735" in http("GET", "/planner/test/planner-beta.ics"), 40)
         report["checks"]["nativePlanningTabAndSeconds"] = True
         task_ics = http("GET", "/planner/test/planner-beta.ics")
         assert "meeting-one" in task_ics and "meeting-two" in task_ics and task_ics.count("RELATED-TO") == 2
         assert "Original user description" in task_ics
         report["checks"]["nativeMultiEventLinks"] = True
+
+        wait(lambda: not editor("return true;"), 15)
+        # Exercise links imported without the plug-in's optional iCalendar parameter.
+        import re
+        unfolded = re.sub(r"\r?\n[ \t]", "", task_ics)
+        assert "X-ZHOUANDREW-PLANNER=TRUE" in unfolded
+        raw_relationships = unfolded.splitlines()
+        migrated = [
+            "RELATED-TO;RELTYPE=SIBLING:meeting-one"
+            if line.startswith("RELATED-TO") and line.endswith(":meeting-one") else line
+            for line in raw_relationships
+        ]
+        index = migrated.index("END:VTODO")
+        migrated[index:index] = ["RELATED-TO;RELTYPE=PARENT:planner-alpha", "RELATED-TO;RELTYPE=PARENT:meeting-one"]
+        http("PUT", "/planner/test/planner-beta.ics", "\r\n".join(migrated) + "\r\n")
+        chrome("""const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+          cal.manager.getCalendarById("planner-test").refresh();""")
+        wait(lambda: chrome("""const done=arguments[arguments.length-1];
+          const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+          cal.manager.getCalendarById("planner-test").getItem("planner-beta").then(item=>
+            done(item?.getRelations().some(rel=>rel.relId==="planner-alpha")));""", asynchronous=True))
+        planner_dom('d.querySelector("#tasks tr[data-key]").click(); d.getElementById("openTask").click();return true;')
+        assert wait(lambda: editor("""const tab=d.getElementById("task-planner-tab");
+          tab.parentNode.selectedItem=tab;
+          const rows=[...d.querySelectorAll("tabpanel li")];
+          const row=rows.find(item=>item.textContent.includes("Fixture meeting 1"));
+          return Boolean(row?.querySelector("button"));
+          """), 15)
+        assert editor("""const rows=[...d.querySelectorAll("tabpanel li")];
+          rows.find(item=>item.textContent.includes("Fixture meeting 1")).querySelector("button").click();
+          w.document.getElementById("cmd_accept").doCommand();return true;""")
+        def check_removal():
+            task = re.sub(r"\r?\n[ \t]", "", http("GET", "/planner/test/planner-beta.ics"))
+            return ("RELATED-TO;RELTYPE=SIBLING:meeting-one" not in task and
+                    "RELATED-TO;RELTYPE=PARENT:meeting-one" in task and
+                    "RELATED-TO;RELTYPE=PARENT:planner-alpha" in task and
+                    task.count("RELATED-TO") == 3 and ":meeting-two" in task and
+                    "Original user description" in task)
+        try:
+            wait(check_removal, 12)
+        except RuntimeError:
+            print("REMAINING", re.sub(r"\r?\n[ \t]", "", http("GET", "/planner/test/planner-beta.ics")), flush=True)
+            raise
+        wait(lambda: not editor("return true;"), 15)
+        assert "SUMMARY:Fixture meeting 1" in http("GET", "/planner/test/meeting-one.ics")
+        planner_dom('d.querySelector("#tasks tr[data-key]").click(); d.getElementById("openTask").click();return true;')
+        wait(lambda: editor("""const rows=[...d.querySelectorAll("tabpanel li")];
+          return rows.some(row=>row.textContent.includes("Fixture meeting 2") && row.querySelector("button")) &&
+            !rows.some(row=>row.textContent.includes("Fixture meeting 1"));"""), 15)
+        assert editor('w.document.getElementById("cmd_accept").doCommand();return true;')
+        report["checks"]["removeReopenedEventLinkPreservesEventAndOtherRelations"] = True
 
         local = datetime.now(timezone.utc)
         start_time = (local + timedelta(minutes=3)).strftime("%H:%M")

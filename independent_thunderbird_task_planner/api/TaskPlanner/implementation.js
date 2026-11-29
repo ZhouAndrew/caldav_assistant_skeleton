@@ -305,9 +305,21 @@ function installEditor(win, owner) {
   }
   estimates.append(field(doc, "strong", "预计耗时 "), label("分钟", minutes), label("秒", secondsInput));
   const links = new Map();
+  const originalEventRelations = new Set();
+  const pendingEventRelations = new Map();
+  const unlinked = new Set();
   const RELATION = "X-ZHOUANDREW-PLANNER";
+  const tagged = relation => String(relation.getParameter(RELATION)).toUpperCase() === "TRUE";
+  const isEventRelation = relation => tagged(relation) || originalEventRelations.has(relation.icalString);
   for (const relation of item.getRelations()) {
-    links.set(relation.relId, { id: relation.relId, title: relation.relId, managed: relation.getParameter(RELATION) === "TRUE" });
+    const id = relation.relId;
+    if (tagged(relation)) {
+      links.set(id, { id, title: id });
+    } else if (String(relation.relType).toUpperCase() === "SIBLING") {
+      const candidates = pendingEventRelations.get(id) || [];
+      candidates.push(relation.icalString);
+      pendingEventRelations.set(id, candidates);
+    }
   }
   const error = field(doc, "p");
   error.setAttribute("role", "status");
@@ -341,10 +353,11 @@ function installEditor(win, owner) {
   function renderLinks() {
     list.replaceChildren(...[...links.values()].map(event => {
       const entry = field(doc, "li", resolved.get(event.id) || event.title);
-      if (event.managed && writable) {
-        const remove = field(doc, "button", "移除");
+      if (writable) {
+        const remove = field(doc, "button", "移除关联");
         remove.addEventListener("click", () => {
           links.delete(event.id);
+          unlinked.add(event.id);
           linksDirty = true;
           win.updateParentSaveControls?.();
           renderLinks();
@@ -398,7 +411,10 @@ function installEditor(win, owner) {
     if (!picker.hidden) refreshEvents();
   };
   apply.onclick = () => {
-    for (const [uid, event] of checked) links.set(uid, { ...event, managed: true });
+    for (const [uid, event] of checked) {
+      links.set(uid, event);
+      unlinked.delete(uid);
+    }
     if (checked.size) linksDirty = true;
     checked.clear();
     picker.hidden = true;
@@ -411,11 +427,16 @@ function installEditor(win, owner) {
   doc.getElementById("event-grid-tabs").insertBefore(tab, doc.getElementById("event-grid-tab-attendees"));
   doc.getElementById("event-grid-tabpanels").insertBefore(panel, doc.getElementById("event-grid-tabpanel-attendees"));
   renderLinks();
-  for (const relation of links.values()) {
-    Promise.allSettled(calendars().map(calendar => calendar.getItem(relation.id))).then(found => {
+  for (const id of new Set([...links.keys(), ...pendingEventRelations.keys()])) {
+    Promise.allSettled(calendars().map(calendar => calendar.getItem(id))).then(found => {
+      if (win.closed) return;
       const matching = found.filter(result => result.status === "fulfilled" && result.value?.isEvent());
-      if (matching.length === 1) resolved.set(relation.id, matching[0].value.title);
-      if (!win.closed) renderLinks();
+      if (matching.length !== 1) return;
+      const { title } = matching[0].value;
+      for (const relation of pendingEventRelations.get(id) || []) originalEventRelations.add(relation);
+      if (!unlinked.has(id) && !links.has(id)) links.set(id, { id, title });
+      resolved.set(id, title);
+      renderLinks();
     });
   }
 
@@ -438,10 +459,16 @@ function installEditor(win, owner) {
       setInteger(edited, ESTIMATE, value);
     }
     if (linksDirty) {
-      for (const relation of edited.getRelations()) {
-        if (relation.getParameter(RELATION) === "TRUE" && !links.has(relation.relId)) edited.removeRelation(relation);
+      const existing = edited.getRelations();
+      const kept = existing.filter(relation =>
+        !unlinked.has(relation.relId) || !isEventRelation(relation));
+      if (kept.length !== existing.length) {
+        // Thunderbird removes by UID and RELTYPE, which can also match an unrelated record.
+        edited.removeAllRelations();
+        for (const relation of kept) edited.addRelation(relation);
       }
-      const ids = new Set(edited.getRelations().map(relation => relation.relId));
+      const ids = new Set(kept.filter(isEventRelation)
+        .map(relation => relation.relId));
       for (const event of links.values()) {
         if (ids.has(event.id)) continue;
         const relation = new CalRelation();
