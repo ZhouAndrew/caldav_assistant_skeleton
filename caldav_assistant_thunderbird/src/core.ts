@@ -7,6 +7,68 @@ namespace AssistantActionPlan {
   export interface Changes { readonly status: string; readonly percentComplete: number; readonly description: string; }
   export interface Plan { readonly action: Action; readonly target: Identity; readonly expected: Changes; readonly nextCurrentWorkId: string | null; }
   const marker = '\n[CalDAV Assistant session v1] ';
+  export interface LinkedEvent {
+    readonly uid: string;
+    readonly title: string;
+  }
+  export interface TaskPlanning {
+    readonly v: 1;
+    readonly estimateMinutes: number | null;
+    readonly relatedEvent: LinkedEvent | null;
+  }
+  const planningNotice = '—— 上方正文可编辑，请保留下面一行 CalDAV Assistant 同步数据 ——';
+  const planningMarker = '[CALDAV-ASSISTANT] ';
+
+  function planningBlock(description: string): { body: string; planning: TaskPlanning | null } {
+    const notices = [...description.matchAll(/^—— 上方正文可编辑，请保留下面一行 CalDAV Assistant 同步数据 ——$/gm)];
+    const markers = [...description.matchAll(/^\[CALDAV-ASSISTANT\](?: |$)/gm)];
+    if (notices.length === 0 && markers.length === 0) return {body: description, planning: null};
+    const notice = notices[0];
+    const match = markers[0];
+    if (notices.length !== 1 || markers.length !== 1 ||
+        typeof notice?.index !== 'number' || typeof match?.index !== 'number' ||
+        description.slice(notice.index + planningNotice.length, match.index) !== '\n') {
+      throw new Error('同步数据区块不完整，请在 Thunderbird 原生任务描述中检查末尾两行。');
+    }
+    try {
+      const planning = JSON.parse(description.slice(match.index + planningMarker.length)) as Partial<TaskPlanning>;
+      const {estimateMinutes, relatedEvent} = planning;
+      if (planning.v !== 1 || !Object.keys(planning).every(key => ['v', 'estimateMinutes', 'relatedEvent'].includes(key)) ||
+          !(estimateMinutes === null || (typeof estimateMinutes === 'number' && Number.isSafeInteger(estimateMinutes) && estimateMinutes > 0)) ||
+          !(relatedEvent === null || (relatedEvent && typeof relatedEvent.uid === 'string' && relatedEvent.uid.length > 0 &&
+            typeof relatedEvent.title === 'string' && Object.keys(relatedEvent).every(key => ['uid', 'title'].includes(key))))) {
+        throw new Error('Invalid task planning');
+      }
+      const prefix = description.slice(0, notice.index);
+      return {body: prefix.endsWith('\n\n') ? prefix.slice(0, -2) : prefix, planning: {v: 1, estimateMinutes, relatedEvent}};
+    } catch {
+      throw new Error('无法读取任务的同步数据，请检查描述末尾的 JSON。');
+    }
+  }
+
+  export function readTaskPlanning(description: string): TaskPlanning {
+    return planningBlock(description).planning ?? {v: 1, estimateMinutes: null, relatedEvent: null};
+  }
+
+  export function writeTaskPlanning(description: string, planning: TaskPlanning): string {
+    const {body} = planningBlock(description);
+    if (planning.estimateMinutes === null && planning.relatedEvent === null) return body;
+    const separator = body ? '\n\n' : '';
+    const updated = body + separator + planningNotice + '\n' + planningMarker + JSON.stringify(planning);
+    readTaskPlanning(updated);
+    return updated;
+  }
+
+  function appendSession(description: string, record: Session): string {
+    // A new session belongs before the existing planning footer. Leave invalid
+    // footers intact so they remain available for recovery in the native editor.
+    const line = marker + JSON.stringify(record);
+    const footer = description.lastIndexOf('\n\n' + planningNotice + '\n' + planningMarker);
+    if (description.startsWith(planningNotice + '\n' + planningMarker)) return line + '\n\n' + description;
+    if (footer === -1) return description + line;
+    return description.slice(0, footer) + line + description.slice(footer);
+  }
+
   export function identity(ref: Identity): string {
     if (!ref.calendarId || !ref.id) throw new Error('Validation: missing identity');
     return [ref.calendarId, ref.id, ref.recurrenceId || ''].map(encodeURIComponent).join('|');
@@ -62,7 +124,7 @@ namespace AssistantActionPlan {
           !['','NEEDS-ACTION','IN-PROCESS'].includes(task.status)) throw new Error('Validation: invalid task');
       const record: Session = {version:1, identity:key, token, start:at, beforeStatus:task.status,
         beforePercent:task.percentComplete, end:null, result:null};
-      expected = {status:'IN-PROCESS', percentComplete:task.percentComplete, description:description + marker + JSON.stringify(record)};
+      expected = {status:'IN-PROCESS', percentComplete:task.percentComplete, description:appendSession(description, record)};
     } else {
       if (currentWorkId !== key) throw new Error('Conflict: not current task');
       if (!open || open.identity !== key || Date.parse(at) < Date.parse(open.start)) throw new Error('Validation: missing or wrong session');
