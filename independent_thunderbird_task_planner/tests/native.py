@@ -451,7 +451,12 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
               Services.prefs.setBoolPref("calendar.paste.intoSelectedCalendar",true);
               Services.prefs.setBoolPref("calendar.item.promptDelete",false);
               const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
-              cal.view.getCompositeCalendar(w).defaultCalendar=cal.manager.getCalendarById("planner-test");""")
+              const target=cal.manager.getCalendarById("planner-test");
+              for(const calendar of cal.manager.getCalendars()) {
+                if(calendar.id!==target.id) calendar.readOnly=true;
+              }
+              cal.view.getCompositeCalendar(w).defaultCalendar=target;
+              return w.getSelectedCalendar()?.id;""")
             fixture_path = "/planner/test/clipboard-fixture.ics"
             http("PUT", fixture_path, http("GET", "/planner/test/meeting-one.ics")
                  .replace("UID:meeting-one", "UID:clipboard-fixture")
@@ -487,7 +492,19 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                         return row.findtext("{DAV:}href")
                 return False
 
-            pasted_path = wait(pasted_item, 20)
+            try:
+                pasted_path = wait(pasted_item, 20)
+            except RuntimeError:
+                print("Paste state:", chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+                  const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+                  return {view:w.currentView()?.id, day:w.currentView()?.selectedDay?.icalString,
+                    selected:w.getSelectedCalendar()?.id, canPaste:w.canPaste(),
+                    calendars:cal.manager.getCalendars().map(c=>[c.id,c.readOnly,c.getProperty("currentStatus")]),
+                    windows:[...Services.wm.getEnumerator(null)].map(w=>w.document.documentURI),
+                    console:Services.console.getMessageArray().slice(-12).map(m=>m.message)};"""), flush=True)
+                print("Recent CalDAV writes:", "\n".join(line for line in results.with_name("radicale.log").read_text()
+                      .splitlines() if "PUT request" in line or "DELETE request" in line)[-2400:], flush=True)
+                raise
             assert pasted_path != fixture_path
             http("DELETE", pasted_path)
             report["checks"]["rowMenusCutAndPasteThroughNativeClipboardAndCalDAV"] = True
