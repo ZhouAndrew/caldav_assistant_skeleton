@@ -119,6 +119,11 @@ browser.runtime.onMessage.addListener(message => {
   if (message?.type === "assistant-reconcile-current-work") {
     return AssistantExecutor.reconcileFinishedCurrentWork();
   }
+  if (message?.type === "assistant-save-task-planning") {
+    return AssistantExecutor.saveTaskPlanning(
+      message.reference, message.previous, message.estimateMinutes, message.eventSelection
+    );
+  }
   if (message?.type !== "assistant-work-action") return undefined;
   if (!["start","stop","complete","cancel"].includes(message.action)) return Promise.reject(new Error("Validation: invalid action"));
   return message.action === "start"
