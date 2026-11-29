@@ -1471,6 +1471,10 @@ async function updateTaskApi(calendarId, itemId, changes, recurrenceId = "") {
     async () => {
       const calendar = writableCalendarById(calendarId, "task");
       const oldItem = await findItem(calendar, itemId, "task", recurrenceId);
+      if (changes && "expectedDescription" in changes &&
+          String(oldItem.getProperty("DESCRIPTION") || "") !== changes.expectedDescription) {
+        throw new ExtensionError("任务描述已更新，请重新打开规划后再保存。");
+      }
       const changed = await modifyItem(calendar, oldItem, item =>
         applyTaskChanges(item, changes || {})
       );
