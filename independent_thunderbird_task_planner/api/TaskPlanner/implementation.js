@@ -149,7 +149,7 @@ function eventView(item) {
   return { ...ref, key: key(ref), title: item.title || "(无标题)", start: seconds(item.startDate),
     end: seconds(item.endDate), allDay: item.startDate?.isDate ?? false, busy: item.getProperty("TRANSP") !== "TRANSPARENT",
     status: item.status || "", owner: item.getProperty(OWNER) || "", note: String(item.getProperty("DESCRIPTION") || ""),
-    alarms, revision: item.icalString,
+    alarms, alarmCount: item.getAlarms().length, revision: item.icalString,
     calendarName: item.calendar.name, color: item.calendar.getProperty("color") || "" };
 }
 
@@ -314,6 +314,25 @@ async function writeEvent(data, expected) {
     throw Error("计划事件回读不一致");
   }
   return result;
+}
+
+async function clearEventAlarms(ref, expected) {
+  const calendar = calendarById(ref.calendarId);
+  online(calendar);
+  const existing = await authoritative(calendar, ref, await findItem(calendar, ref));
+  if (!existing) return null;
+  const view = eventView(existing);
+  if (view.owner !== ref.id || view.revision !== expected) throw Error("计划事件发生并发修改");
+  if (view.start <= Math.floor(Date.now() / 1000) || !view.alarmCount) return view;
+  if (!cal.acl.isCalendarWritable(calendar)) throw Error("计划日历不可写");
+  const item = existing.clone();
+  item.clearAlarms();
+  await calendar.modifyItem(item, existing);
+  const saved = await authoritative(calendar, ref, await findItem(calendar, ref));
+  if (!saved || saved.getProperty(OWNER) !== ref.id || saved.getAlarms().length) {
+    throw Error("撤销提醒后回读不一致");
+  }
+  return eventView(saved);
 }
 
 function field(doc, tag, text = "") {
@@ -704,7 +723,7 @@ this.TaskPlanner = class extends ExtensionAPI {
       }, 0), { once: true });
     };
     Services.obs.addObserver(this.documentObserver, "document-element-inserted");
-    this.networkObserver = () => this.emit({ kind: "load" });
+    this.networkObserver = () => this.emit({ kind: "network" });
     Services.obs.addObserver(this.networkObserver, "network:offline-status-changed");
     this.transactionGuards = [CalTransactionManager.prototype, CalBatchTransaction.prototype].map(prototype => {
       const commit = prototype.commit;
@@ -798,6 +817,8 @@ this.TaskPlanner = class extends ExtensionAPI {
         return item?.isEvent() ? eventView(item) : null;
       },
       writeEvent,
+      clearEventAlarms,
+      calendarOffline: async id => Services.io.offline && cal.manager.getCalendarById(id)?.type === "caldav",
       deleteEvent: async (ref, expected) => {
         const calendar = calendarById(ref.calendarId);
         online(calendar);

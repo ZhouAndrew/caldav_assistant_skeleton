@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { assignOrder, makeSchedule } from "../generated/planner.js";
 import { isPlanReady, normalizeSettings, validateSettings } from "../application/settings.mjs";
-import { archiveElapsed, reconcile, sameAlarms } from "../application/reconcile.mjs";
+import { archiveElapsed, disarmFutureEvents, reconcile, sameAlarms } from "../application/reconcile.mjs";
 
 const task = (key, estimate, created = 0, order = null) => ({
   key, title: key, estimate, created, order, calendarId: "source", id: key, recurrence: "",
@@ -14,6 +14,14 @@ test("default serials are global, chronological and skip explicit numbers", () =
   const order = assignOrder([task("later", 1, 6), task("manual", 1, 8, 2),
     task("earlier", 1, 2), task("unknown", 1, null)], { unknown: 8 });
   assert.deepEqual(Object.fromEntries(order), { earlier: 1, later: 3, manual: 2, unknown: 4 });
+});
+
+test("legacy duplicate serials display uniquely without claiming explicit serials", () => {
+  const order = assignOrder([task("a", 1, 1, 316), task("b", 1, 2, 316), task("c", 1, 3, 317),
+    task("MAX", 1, 5, Number.MAX_SAFE_INTEGER), task("maxDuplicate", 1, 6, Number.MAX_SAFE_INTEGER),
+    task("d", 1, 4)], {});
+  assert.deepEqual(Object.fromEntries(order),
+    { a: 316, b: 318, c: 317, MAX: Number.MAX_SAFE_INTEGER, maxDuplicate: 1, d: 2 });
 });
 
 test("defer, split and fill produce different deterministic schedules", () => {
@@ -72,6 +80,34 @@ test("rescheduling keeps the UID, cancellation disarms the event, history stays 
   await archiveElapsed({ api, state, now: 10000, persist });
   assert.equal(JSON.stringify(state.history[first]), history);
   assert.equal(state.history[second].status, "CONFIRMED");
+});
+
+test("disarming clears future reminders while leaving started and archived events untouched", async () => {
+  const ids = ["future", "started", "archived"];
+  const events = new Map(ids.map((id, i) => [id, {
+    id, owner: id, start: i === 1 ? 10 : 600, alarms: [0, 60], alarmCount: 2, revision: id, title: id,
+  }]));
+  const state = {
+    bindings: Object.fromEntries(ids.map(uid => [uid, { uid, calendarId: "test", last: events.get(uid) }])),
+    history: { archived: {} },
+  };
+  const read = [];
+  const api = {
+    getEvent: async ref => { read.push(ref.id); return events.get(ref.id); },
+    clearEventAlarms: async ref => {
+      const saved = { ...events.get(ref.id), alarmCount: 0, alarms: [] };
+      events.set(ref.id, saved);
+      return saved;
+    },
+  };
+  const run = () => disarmFutureEvents({ api, state, now: 100, persist: async () => {} });
+  assert.deepEqual(await run(), []);
+  assert.deepEqual(await run(), []);
+  assert.deepEqual(read, ["future"]);
+  assert.deepEqual(events.get("future").alarms, []);
+  assert.equal(events.get("future").start, 600);
+  assert.deepEqual(events.get("started").alarms, [0, 60]);
+  assert.deepEqual(events.get("archived").alarms, [0, 60]);
 });
 
 test("new plans enable event creation, migrate old reminders and validate multiple offsets", () => {

@@ -34,14 +34,28 @@ export function assignOrder(tasks: readonly Task[], firstSeen: Readonly<Record<s
   const sorted = [...tasks].sort((a, b) =>
     (a.created ?? firstSeen[a.key] ?? 0) - (b.created ?? firstSeen[b.key] ?? 0) ||
     a.key.localeCompare(b.key));
+  const claimed = new Set<number>();
   let candidate = 1;
   for (const task of sorted) {
-    if (positive(task.order)) {
+    if (!positive(task.order)) continue;
+    if (!claimed.has(task.order)) {
+      claimed.add(task.order);
       order.set(task.key, task.order);
-    } else {
-      while (occupied.has(candidate)) candidate++;
-      order.set(task.key, candidate++);
+      continue;
     }
+    let replacement = task.order + 1;
+    while (Number.isSafeInteger(replacement) && occupied.has(replacement)) replacement++;
+    if (!Number.isSafeInteger(replacement)) {
+      while (occupied.has(candidate)) candidate++;
+      replacement = candidate++;
+    }
+    occupied.add(replacement);
+    order.set(task.key, replacement);
+  }
+  for (const task of sorted) {
+    if (order.has(task.key)) continue;
+    while (occupied.has(candidate)) candidate++;
+    order.set(task.key, candidate++);
   }
   return order;
 }

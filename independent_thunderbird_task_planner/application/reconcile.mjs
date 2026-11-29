@@ -163,6 +163,30 @@ export async function reconcile({ api, state, plan, input, now, persist, manual 
   return { ...result, failures };
 }
 
+export async function disarmFutureEvents({ api, state, now, persist, verify }) {
+  const failures = new Set();
+  for (const binding of Object.values(state.bindings)) {
+    if (state.history[binding.uid] || binding.last?.start <= now) continue;
+    if (!verify && binding.last && !(binding.last.alarmCount ?? alarmOffsets(binding.last).length)) continue;
+    try {
+      const ref = eventRef(binding);
+      const actual = await api.getEvent(ref, true);
+      if (actual && actual.start <= now) continue;
+      if (actual && actual.owner !== binding.uid) throw Error("待撤销提醒的事件归属不一致");
+      const confirmed = actual?.alarmCount ? await api.clearEventAlarms(ref, actual.revision) : actual;
+      if (confirmed?.alarmCount) continue;
+      if (binding.last) binding.last = { ...binding.last, alarms: [], alarmCount: 0 };
+      else if (confirmed?.owner === binding.uid) binding.last = confirmed;
+      binding.error = "";
+      await persist();
+    } catch (error) {
+      binding.error = error.message || "撤销计划提醒失败";
+      failures.add(binding.error);
+    }
+  }
+  return [...failures];
+}
+
 export async function archiveElapsed({ api, state, now, persist }) {
   let changed = false;
   for (const binding of Object.values(state.bindings)) {

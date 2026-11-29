@@ -1,6 +1,6 @@
 import { assignOrder, positive } from "../generated/planner.js";
 import { baseFilter, isPlanReady, normalizeSettings, validateSettings } from "./settings.mjs";
-import { archiveElapsed, lockedSegments, reconcile, sameAlarms, scheduleFor } from "./reconcile.mjs";
+import { archiveElapsed, disarmFutureEvents, lockedSegments, reconcile, sameAlarms, scheduleFor } from "./reconcile.mjs";
 import { dailyLogEndpoint, processOutbox, testWordPress } from "./wordpress.mjs";
 
 const api = browser.TaskPlanner;
@@ -144,7 +144,10 @@ async function updatePlan(manual = false, restore = false) {
     await archiveElapsed({ api, state, now: currentTime, persist });
     const plan = await activePlan();
     if (!plan) {
-      planError = "";
+      const verify = manual || checkCalendar;
+      checkCalendar = false;
+      const failures = await disarmFutureEvents({ api, state, now: currentTime, persist, verify });
+      planError = failures.join("；");
       return;
     }
     const input = await readInputs(plan.day, plan.filter, plan.settings);
@@ -168,6 +171,9 @@ async function updatePlan(manual = false, restore = false) {
   } catch (error) {
     planError = error.message;
   } finally {
+    if (planError && await api.calendarOffline(state.settings.target)) {
+      planError = "Thunderbird 当前离线。重新连接后可重试 CalDAV 日历更新。";
+    }
     flushWordPress().catch(() => {});
     tell({ type: "planner-changed" });
   }
@@ -221,7 +227,13 @@ async function changeOrder(message) {
   }
   const display = message.descending ? [...input.rows].reverse() : input.rows;
   const other = display[display.findIndex(task => task.key === item.key) + message.move];
-  if (!other || other.readOnly || item.effective === other.effective) throw Error("相邻任务不可交换");
+  if (!other || other.readOnly) throw Error("相邻任务不可交换");
+  // Free both destinations from legacy duplicate claims before journaling the pair.
+  const destinations = new Set([item.effective, other.effective]);
+  const duplicates = input.universe.filter(task => task.key !== item.key && task.key !== other.key &&
+    destinations.has(task.order) && task.order !== input.order.get(task.key));
+  if (duplicates.some(task => task.readOnly)) throw Error("有只读任务占用了相同排序号");
+  for (const task of duplicates) await api.setOrder(task, input.order.get(task.key), task.order);
   state.move = { item, other, from: item.effective, to: other.effective };
   await persist();
   await recoverMove();
@@ -274,6 +286,10 @@ async function openPlanner(key = "") {
 
 browser.browserAction.onClicked.addListener(() => openPlanner());
 const onCalendarChange = ({ kind, key }) => {
+  if (kind === "network") {
+    checkCalendar = true;
+    attemptedSignature = "";
+  }
   if (kind === "event" && Object.values(state.bindings).some(binding => eventKey(binding) === key)) {
     scheduleManagedCheck(key);
   } else {
@@ -294,6 +310,7 @@ function scheduleManagedCheck(key) {
       const actual = await api.getEvent({ calendarId: binding.calendarId, id: binding.uid }, false);
       const missingNote = actual && !actual.note.includes("【计划事件 · 只读】");
       const mismatch = !actual || !sameAlarms(actual, binding.last) ||
+        (binding.last.alarmCount !== undefined && actual.alarmCount !== binding.last.alarmCount) ||
         ["title", "start", "end", "status", "owner"].some(property => actual[property] !== binding.last[property]);
       if (mismatch || missingNote) {
         if (state.history[binding.uid]) binding.notice = "归档事件在外部被改动，历史快照保持原样";

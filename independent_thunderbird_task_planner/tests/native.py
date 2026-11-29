@@ -295,6 +295,34 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             wait(saved_wp)
             report["checks"]["automaticWordPressProbeRejectsAndAcceptsWithoutSaving"] = True
             assert planner_dom("""d.querySelector('[data-page="plan"]').click();return true;""") is True
+        def refresh_calendar():
+            chrome("""const {cal}=ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs");
+              cal.manager.getCalendarById("planner-test").refresh();""")
+
+        if args.review_ui:
+            import re
+            expected_order = re.compile(r"(?m)^X-ZHOUANDREW-PLANNER-ORDER:(\d+)\s*$")
+
+            def read_order(uid):
+                return expected_order.search(http("GET", f"/planner/test/{uid}.ics"))
+
+            originals = {uid: http("GET", f"/planner/test/{uid}.ics") for uid in ("planner-alpha", "planner-beta")}
+            for uid, raw in originals.items():
+                http("PUT", f"/planner/test/{uid}.ics",
+                     raw.replace("END:VTODO", "X-ZHOUANDREW-PLANNER-ORDER:316\r\nEND:VTODO"))
+            refresh_calendar()
+            wait(lambda: planner_dom("""const rows=[...d.querySelectorAll("#tasks tr[data-key]")];
+              return rows.map(row=>row.cells[0].textContent).join()==="316,317";""") is True)
+            assert planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]");
+              rows[1].click();d.getElementById("up").click();return true;""") is True
+            wait(lambda: read_order("planner-alpha").group(1) == "317" and
+                         read_order("planner-beta").group(1) == "316")
+            for uid, raw in originals.items():
+                http("PUT", f"/planner/test/{uid}.ics", raw)
+            refresh_calendar()
+            wait(lambda: planner_dom("""const rows=[...d.querySelectorAll("#tasks tr[data-key]")];
+              return rows.map(row=>row.cells[0].textContent).join()==="1,2";""") is True)
+            report["checks"]["legacyDuplicateOrderNumbersCanBeMoved"] = True
         if args.review_ui:
             assert planner_dom("""d.querySelector('[data-page="settings"]').click();
               const f=d.getElementById("settingsForm");
@@ -462,7 +490,7 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         report["checks"]["removeReopenedEventLinkPreservesEventAndOtherRelations"] = True
 
         local = datetime.now(timezone.utc)
-        start_time = (local + timedelta(minutes=3)).strftime("%H:%M")
+        start_time = (local + timedelta(minutes=5)).strftime("%H:%M")
         end_time = (local + timedelta(minutes=32)).strftime("%H:%M")
         if start_time >= end_time:
             raise RuntimeError("Run schedule acceptance away from midnight")
@@ -487,6 +515,52 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         assert original.count("TRIGGER:-PT1M") == 2
         report["checks"]["defaultEventCreationWithMultipleAlarms"] = True
         if args.review_ui:
+            def save_plan(script, values=None):
+                assert planner_dom("""d.querySelector('[data-page="settings"]').click();
+                  const f=d.getElementById("settingsForm");""" + script + """
+                  f.requestSubmit(); return true;""", values) is True
+                wait(lambda: planner_dom("""const f=d.getElementById("settingsForm");
+                  return !f.querySelector('button[type=submit]').disabled &&
+                    d.getElementById("planSettingsStatus").textContent.includes("已保存");""") is True)
+
+            def read_events(count, offset=None):
+                def expected():
+                    body = event_data()
+                    return body if body.count("BEGIN:VEVENT") == 2 and body.count("BEGIN:VALARM") == count and (
+                        not offset or body.count(offset) == 2) else False
+                return wait(expected, 35)
+
+            def event_uids(body):
+                return set(re.findall(r"(?m)^UID:(.+)$", body))
+
+            initial_uids = event_uids(original)
+            save_plan("f.elements.enabled.checked=false;")
+            assert event_uids(read_events(0)) == initial_uids
+            report["checks"]["disablingPlanRemovesFutureAlarmsFromCalDAV"] = True
+            save_plan("f.elements.enabled.checked=true;")
+            assert event_uids(read_events(4, "TRIGGER:-PT1M")) == initial_uids
+            save_plan('d.getElementById("windows").replaceChildren();')
+            assert event_uids(read_events(0)) == initial_uids
+            report["checks"]["clearingAllWindowsRemovesFutureAlarmsFromCalDAV"] = True
+            save_plan("""d.getElementById("addWindow").click();
+              d.querySelector('[data-bound="start"]').value=arguments[0];
+              d.querySelector('[data-bound="end"]').value=arguments[1];""", [start_time, end_time])
+            assert event_uids(read_events(4, "TRIGGER:-PT1M")) == initial_uids
+            report["checks"]["restoringWindowsReattachesAlarmsToTheSameEvents"] = True
+
+            chrome("Services.io.manageOfflineStatus=false; Services.io.offline=true;")
+            try:
+                save_plan('f.elements.leads.value="2，0";')
+                wait(lambda: planner_dom("""return d.getElementById("planSyncStatus").textContent
+                  .includes("Thunderbird 当前离线");""") is True, 20)
+                assert event_data().count("TRIGGER:-PT1M") == 2
+                report["checks"]["offlineSettingsSaveShowsLocalisedCalDAVError"] = True
+            finally:
+                chrome("Services.io.offline=false;")
+            assert event_uids(read_events(4, "TRIGGER:-PT2M")) == initial_uids
+            report["checks"]["reconnectUpdatesOriginalEventsWithoutDuplication"] = True
+            save_plan('f.elements.leads.value="1，0";')
+            original = read_events(4, "TRIGGER:-PT1M")
             capture("02-reminder-settings")
             assert planner_dom("""d.querySelector('[data-page="plan"]').click();return true;""") is True
             wait(lambda: planner_dom("""const labels=[...d.querySelectorAll("#agenda tr")].map(row=>row.cells[1]?.textContent);

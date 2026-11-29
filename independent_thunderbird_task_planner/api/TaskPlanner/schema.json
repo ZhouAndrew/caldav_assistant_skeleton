@@ -185,6 +185,21 @@
         ]
       },
       {
+        "name": "clearEventAlarms",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "identity", "type": "object", "additionalProperties": { "type": "any" } },
+          { "name": "revision", "type": "string" }
+        ]
+      },
+      {
+        "name": "calendarOffline",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "calendarId", "type": "string" }]
+      },
+      {
         "name": "deleteEvent",
         "type": "function",
         "async": true,
