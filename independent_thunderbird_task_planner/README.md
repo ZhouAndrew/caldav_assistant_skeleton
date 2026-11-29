@@ -28,6 +28,6 @@ npm run package
 python tests/native.py --thunderbird /path/to/thunderbird --xpi /path/to/package.xpi --report /tmp/planner-report.json
 ```
 
-测试使用独立的临时 Thunderbird 配置和本地日历数据。WordPress 单元测试覆盖接口契约、跨日和重绑拒写，以及请求已经提交但响应丢失后的去重重试。
+测试使用独立的临时 Thunderbird 配置和本地日历数据。加上 `--check-alarm` 可验证空闲 CalDAV 请求频率、到点触发和原生提醒窗口。WordPress 单元测试覆盖接口契约、跨日和重绑拒写，以及请求已经提交但响应丢失后的去重重试。
 
 可用真实的隔离 WordPress 环境执行 `node tests/wordpress-live.mjs`。测试环境须安装 LauncherOnOS Daily Log REST 1.0.0 并绑定当天的测试文章。通过 `PLANNER_TEST_WORDPRESS` 传入包含 `fixture: true`、`site`、`user`、`password` 的 JSON。测试会向绑定的文章写入一条可识别的记录并回读。

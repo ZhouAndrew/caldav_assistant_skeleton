@@ -19,6 +19,11 @@ const FILTERS = ["all", "notstarted", "overdue", "open", "completed", "today",
   "throughcurrent", "throughtoday", "throughsevendays", "thisCalendarMonth", "future", "current", "currentview"];
 const TYPE = Ci.calICalendar;
 const html = "http://www.w3.org/1999/xhtml";
+const verificationReads = new Map();
+const itemReadChangeLog = {
+  QueryInterface: ChromeUtils.generateQI(["calIGenericOperationListener"]),
+  onResult() {},
+};
 
 function mainWindow() {
   const win = Services.wm.getMostRecentWindow("mail:3pane");
@@ -110,6 +115,8 @@ async function authoritative(calendar, ref, existing) {
   const exposed = calendar.wrappedJSObject || calendar;
   const provider = exposed.mUncachedCalendar?.wrappedJSObject || exposed;
   if (typeof provider.getUpdatedItem !== "function") throw Error("无法从 CalDAV 服务器回读");
+  const calendarId = calendar.id;
+  verificationReads.set(calendarId, (verificationReads.get(calendarId) || 0) + 1);
   let timeout;
   try {
     await new Promise((resolve, reject) => {
@@ -125,16 +132,26 @@ async function authoritative(calendar, ref, existing) {
             return;
           }
           try {
-            if (provider.isCached && detail?.id) await provider.mOfflineStorage.modifyItem(detail, null);
+            if (provider.isCached && detail?.id) {
+              const cached = await provider.mOfflineStorage.getItem(detail.id);
+              if (cached?.icalString !== detail.icalString) {
+                await provider.mOfflineStorage.modifyItem(detail, null);
+              }
+            }
             resolve();
           } catch (error) {
             reject(error);
           }
         },
-      });
+      // A cached provider otherwise treats every multiget as a calendar load
+      // and starts a full sync. This request only verifies one item.
+      }, provider.isCached ? itemReadChangeLog : undefined);
     });
   } finally {
     timeout?.cancel();
+    const remaining = verificationReads.get(calendarId) - 1;
+    if (remaining) verificationReads.set(calendarId, remaining);
+    else verificationReads.delete(calendarId);
   }
   return findItem(provider, ref);
 }
@@ -485,7 +502,9 @@ this.TaskPlanner = class extends ExtensionAPI {
   calendarObserver = {
     QueryInterface: ChromeUtils.generateQI(["calIObserver"]),
     onStartBatch() {}, onEndBatch() {}, onError() {}, onPropertyChanged() {}, onPropertyDeleting() {},
-    onLoad: () => this.emit({ kind: "load" }),
+    onLoad: calendar => {
+      if (!verificationReads.has(calendar?.id)) this.emit({ kind: "load" });
+    },
     onAddItem: item => this.changed(item),
     onModifyItem: item => this.changed(item),
     onDeleteItem: item => this.changed(item),

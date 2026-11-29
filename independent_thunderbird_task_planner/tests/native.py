@@ -17,6 +17,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--thunderbird", required=True)
 parser.add_argument("--xpi", required=True)
 parser.add_argument("--report", required=True)
+parser.add_argument("--check-alarm", action="store_true")
 args = parser.parse_args()
 ADDON = "independent-task-planner@zhouandrew.addons.thunderbird.net"
 xpi = Path(args.xpi).resolve()
@@ -324,6 +325,44 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         planner_dom("""d.querySelector('[data-page="history"]').click();return true;""")
         wait(lambda: planner_dom('return d.getElementById("archives")?.textContent.includes("已取消");'))
         report["checks"]["archiveAvailableAfterRestart"] = True
+        if args.check_alarm:
+            chrome("""const w=Services.wm.getMostRecentWindow("mail:3pane");
+              const alarm=Cc["@mozilla.org/calendar/alarm-service;1"].getService(Ci.calIAlarmService);
+              Services.prefs.setBoolPref("calendar.alarms.show",true);
+              w.__plannerFired=[];
+              w.__plannerAlarmObserver={
+                QueryInterface:ChromeUtils.generateQI(["calIAlarmServiceObserver"]),
+                onAlarm(item){if(item.getProperty("X-ZHOUANDREW-PLANNER-BINDING"))w.__plannerFired.push(item.id);},
+                onRemoveAlarmsByItem(){},onRemoveAlarmsByCalendar(){},onAlarmsLoaded(){}
+              };
+              alarm.addObserver(w.__plannerAlarmObserver);""")
+            local = datetime.now(timezone.utc)
+            next_time = (local + timedelta(seconds=40)).replace(second=0, microsecond=0) + timedelta(minutes=1)
+            end_time = next_time + timedelta(minutes=20)
+            assert next_time.date() == local.date()
+            planner_dom("""d.querySelector('[data-page="settings"]').click();
+              const f=d.getElementById("settingsForm");
+              f.elements.lead.value="0";
+              d.querySelector('[data-bound="start"]').value=arguments[0];
+              d.querySelector('[data-bound="end"]').value=arguments[1];
+              f.requestSubmit(); return true;""", [next_time.strftime("%H:%M"), end_time.strftime("%H:%M")])
+            expected_date = "DTSTART:" + next_time.strftime("%Y%m%dT%H%M%SZ")
+            wait(lambda: expected_date in event_data(), 20)
+            request_log = results.with_name("radicale.log")
+            requests_before = request_log.read_text().count("REPORT request for")
+            time.sleep(5)
+            idle_requests = request_log.read_text().count("REPORT request for") - requests_before
+            report["idleCalDAVRequestsIn5Seconds"] = idle_requests
+            assert idle_requests <= 4, f"Unexpected idle CalDAV traffic: {idle_requests}"
+            report["checks"]["idleCalDAVIsQuiescent"] = True
+            print("Waiting for native reminder", flush=True)
+            alarm_uid = wait(lambda: chrome("""return Services.wm.getMostRecentWindow("mail:3pane").__plannerFired?.[0];"""),
+                             max(20, (next_time - datetime.now(timezone.utc)).total_seconds() + 20))
+            assert alarm_uid in {uid.strip() for uid in uid_before}
+            wait(lambda: chrome("""return [...Services.wm.getEnumerator(null)].some(w=>
+              w.location.href==="chrome://calendar/content/calendar-alarm-dialog.xhtml");"""), 10)
+            report["checks"]["nativeAlarmFired"] = True
+            report["checks"]["nativeReminderWindowOpened"] = True
     finally:
         if client:
             try:
