@@ -334,6 +334,11 @@ browser.runtime.onMessage.addListener((message, sender) => {
       return { added: await api.addWordPressCertificateException(origin) };
     }).catch(error => ({ error: error.message || "无法添加证书例外" }));
   }
+  if (message.action === "refreshEvents") {
+    return queue.then(async () => ({
+      failures: await api.refreshEventCalendars(state.filter.calendarIds, state.settings.target),
+    })).catch(error => ({ error: error.message || "无法刷新事件" }));
+  }
   if (message.action === "testWordPress") {
     return wordpressReady.then(async () => ({ status: await testWordPress(wordPressDraft(message.settings, wordpressLogin)) }))
       .catch(error => ({ error: error.message || "WordPress 凭据验证失败" }));

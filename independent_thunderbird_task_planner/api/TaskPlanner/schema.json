@@ -67,6 +67,15 @@
         ]
       },
       {
+        "name": "refreshEventCalendars",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "calendarIds", "type": "any" },
+          { "name": "target", "type": "string" }
+        ]
+      },
+      {
         "name": "getTask",
         "type": "function",
         "async": true,

@@ -247,6 +247,50 @@ async function events(query) {
   return results.flat().map(eventView);
 }
 
+function refreshCalendar(calendar) {
+  return new Promise((resolve, reject) => {
+    let finished = false;
+    const finish = error => {
+      if (finished) return;
+      finished = true;
+      timer.cancel();
+      calendar.removeObserver(observer);
+      if (error) reject(error);
+      else resolve();
+    };
+    const observer = {
+      QueryInterface: ChromeUtils.generateQI(["calIObserver"]),
+      onStartBatch() {}, onEndBatch() {},
+      onAddItem() {}, onModifyItem() {}, onDeleteItem() {},
+      onPropertyChanged() {}, onPropertyDeleting() {},
+      onLoad() { finish(); },
+      onError() { finish(Error("日历请求失败")); },
+    };
+    const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+    timer.initWithCallback(() => finish(Error("等待日历刷新超时")), 15000, Ci.nsITimer.TYPE_ONE_SHOT);
+    calendar.addObserver(observer);
+    Promise.resolve().then(() => calendar.refresh()).catch(finish);
+  });
+}
+
+async function refreshEventCalendars(ids, target) {
+  const calendarsById = new Map(chooseCalendars(ids).map(calendar => [calendar.id, calendar]));
+  const targetCalendar = target && cal.manager.getCalendarById(target);
+  if (targetCalendar && !targetCalendar.getProperty("disabled")) calendarsById.set(target, targetCalendar);
+  const refreshable = [...calendarsById.values()].filter(calendar =>
+    calendar.canRefresh && calendar.getProperty("capabilities.events.supported") !== false);
+  const errors = await Promise.all(refreshable.map(async calendar => {
+    try {
+      online(calendar);
+      await refreshCalendar(calendar);
+      return "";
+    } catch (error) {
+      return calendar.name + "：" + (error.message || "刷新失败");
+    }
+  }));
+  return errors.filter(Boolean);
+}
+
 async function setOrder(ref, value, expected) {
   const calendar = calendarById(ref.calendarId);
   online(calendar);
@@ -788,7 +832,7 @@ this.TaskPlanner = class extends ExtensionAPI {
         });
         return { day: today, values };
       },
-      tasks, events,
+      tasks, events, refreshEventCalendars,
       getTask: async ref => {
         const calendar = calendarById(ref.calendarId);
         const item = await findItem(calendar, ref);

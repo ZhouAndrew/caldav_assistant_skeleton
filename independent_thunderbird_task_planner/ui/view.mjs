@@ -424,6 +424,20 @@ $("orderForm").onsubmit = invoke(async event => {
   $("orderForm").hidden = true;
   await refresh();
 });
+$("refreshEvents").onclick = async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  formStatus("eventRefreshStatus", "正在刷新…");
+  try {
+    const { failures } = await send("refreshEvents");
+    await refresh();
+    formStatus("eventRefreshStatus", failures.length ? failures.join("；") : "已刷新", failures.length > 0);
+  } catch (error) {
+    formStatus("eventRefreshStatus", error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+};
 $("retryPlan").onclick = invoke(async () => { await send("retryPlan"); await refresh(); });
 $("restorePlan").onclick = invoke(async () => {
   await send("retryPlan", { restore: true });

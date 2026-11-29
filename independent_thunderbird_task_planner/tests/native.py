@@ -606,6 +606,24 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             assert open_scheduled_beta()
             wait(close_read_only_beta)
             report["checks"]["generatedTimelineOpensReadOnlyCalendarEventWithTaskFilteredOut"] = True
+            meeting_path = "/planner/test/meeting-one.ics"
+            meeting = http("GET", meeting_path)
+            http("PUT", meeting_path, meeting.replace("SUMMARY:Fixture meeting 1", "SUMMARY:Changed on server"))
+            assert planner_dom("""if(d.getElementById("agenda").textContent.includes("Changed on server")) return false;
+              d.getElementById("refreshEvents").click();return true;""") is True
+            wait(lambda: planner_dom("""return d.getElementById("eventRefreshStatus").textContent==="已刷新" &&
+              d.getElementById("agenda").textContent.includes("Changed on server") &&
+              d.getElementById("search").value==="Alpha";""") is True, 20)
+            assert event_uids(event_data()) == initial_uids
+            report["checks"]["manualEventRefreshFetchesCalDAVAndPreservesBrowsingFilter"] = True
+            chrome("Services.io.manageOfflineStatus=false; Services.io.offline=true;")
+            try:
+                assert planner_dom('d.getElementById("refreshEvents").click();return true;') is True
+                wait(lambda: planner_dom("""return d.getElementById("eventRefreshStatus").textContent
+                  .includes("CalDAV 离线") && !d.getElementById("refreshEvents").disabled;""") is True, 12)
+                report["checks"]["manualEventRefreshReportsOfflineAndAllowsRetry"] = True
+            finally:
+                chrome("Services.io.offline=false;")
             search("")
             wait(lambda: planner_dom('return d.querySelectorAll("#tasks tr[data-key]").length === 2;') is True)
             report["checks"]["browsingFilterDoesNotRewriteGeneratedEvents"] = True
