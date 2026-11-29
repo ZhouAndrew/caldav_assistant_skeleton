@@ -386,17 +386,21 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
               w.__plannerFired=[];
               w.__plannerAlarmObserver={
                 QueryInterface:ChromeUtils.generateQI(["calIAlarmServiceObserver"]),
-                onAlarm(item){if(item.getProperty("X-ZHOUANDREW-PLANNER-BINDING"))w.__plannerFired.push(item.id);},
+                onAlarm(item, alarm) {
+                  if (item.getProperty("X-ZHOUANDREW-PLANNER-BINDING")) {
+                    w.__plannerFired.push({id:item.id, offset:alarm.offset.inSeconds, fired:Date.now()});
+                  }
+                },
                 onRemoveAlarmsByItem(){},onRemoveAlarmsByCalendar(){},onAlarmsLoaded(){}
               };
               alarm.addObserver(w.__plannerAlarmObserver);""")
             local = datetime.now(timezone.utc)
-            next_time = (local + timedelta(seconds=40)).replace(second=0, microsecond=0) + timedelta(minutes=1)
+            next_time = (local + timedelta(seconds=80)).replace(second=0, microsecond=0) + timedelta(minutes=1)
             end_time = next_time + timedelta(minutes=20)
             assert next_time.date() == local.date()
             planner_dom("""d.querySelector('[data-page="settings"]').click();
               const f=d.getElementById("settingsForm");
-              f.elements.leads.value="0";
+              f.elements.leads.value="1，0";
               d.querySelector('[data-bound="start"]').value=arguments[0];
               d.querySelector('[data-bound="end"]').value=arguments[1];
               f.requestSubmit(); return true;""", [next_time.strftime("%H:%M"), end_time.strftime("%H:%M")])
@@ -409,13 +413,19 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             report["idleCalDAVRequestsIn5Seconds"] = idle_requests
             assert idle_requests <= 4, f"Unexpected idle CalDAV traffic: {idle_requests}"
             report["checks"]["idleCalDAVIsQuiescent"] = True
-            print("Waiting for native reminder", flush=True)
-            alarm_uid = wait(lambda: chrome("""return Services.wm.getMostRecentWindow("mail:3pane").__plannerFired?.[0];"""),
-                             max(20, (next_time - datetime.now(timezone.utc)).total_seconds() + 20))
-            assert alarm_uid in {uid.strip() for uid in uid_before}
+            print("Waiting for both native reminders", flush=True)
+            fired = wait(lambda: chrome("""const alarms=Services.wm.getMostRecentWindow("mail:3pane").__plannerFired;
+                              return alarms.length >= 2 ? alarms : false;"""),
+                         max(20, (next_time - datetime.now(timezone.utc)).total_seconds() + 30))
+            assert len(fired) == 2 and fired[0]["id"] == fired[1]["id"]
+            assert fired[0]["id"] in {uid.strip() for uid in uid_before}
+            assert [alarm["offset"] for alarm in fired] == [-60, 0]
+            for alarm in fired:
+                expected = next_time.timestamp() + alarm["offset"]
+                assert -1 <= alarm["fired"] / 1000 - expected <= 20, alarm
             wait(lambda: chrome("""return [...Services.wm.getEnumerator(null)].some(w=>
               w.location.href==="chrome://calendar/content/calendar-alarm-dialog.xhtml");"""), 10)
-            report["checks"]["nativeAlarmFired"] = True
+            report["checks"]["bothNativeAlarmsFiredForSameEvent"] = True
             report["checks"]["nativeReminderWindowOpened"] = True
     finally:
         if client:

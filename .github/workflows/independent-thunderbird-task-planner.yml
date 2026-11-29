@@ -1,0 +1,66 @@
+name: Thunderbird Task Planner acceptance
+
+on:
+  push:
+    branches: [feat/task-planner-multiple-reminders]
+  pull_request:
+    branches: [feat/independent-thunderbird-task-planner]
+    paths:
+      - 'independent_thunderbird_task_planner/**'
+      - '.github/workflows/independent-thunderbird-task-planner.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  thunderbird:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: independent_thunderbird_task_planner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install acceptance dependencies
+        run: |
+          python -m pip install 'radicale==3.9.2' marionette_driver
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-0t64 libdbus-glib-1-2 xvfb xauth
+          curl --fail --location --retry 3 \
+            https://archive.mozilla.org/pub/thunderbird/releases/153.1.0esr/linux-x86_64/en-US/thunderbird-153.1.0esr.tar.xz \
+            --output "${RUNNER_TEMP}/thunderbird.tar.xz"
+          tar -xJf "${RUNNER_TEMP}/thunderbird.tar.xz" -C "$RUNNER_TEMP"
+      - name: Unit tests and XPI build
+        run: |
+          npm ci
+          npm test
+          npm run package
+      - name: Install XPI and verify both reminders in Thunderbird
+        run: |
+          packages=(dist/*.xpi)
+          test "${#packages[@]}" -eq 1
+          env -u DISPLAY TZ=UTC python tests/native.py --check-alarm \
+            --thunderbird "${RUNNER_TEMP}/thunderbird/thunderbird" \
+            --xpi "${packages[0]}" --report acceptance/acceptance.json
+      - name: Upload verified XPI with checksum and acceptance report
+        uses: actions/upload-artifact@v4
+        with:
+          name: thunderbird-task-planner-xpi
+          path: |
+            independent_thunderbird_task_planner/dist/*.xpi
+            independent_thunderbird_task_planner/dist/*.sha256
+            independent_thunderbird_task_planner/acceptance/acceptance.json
+          if-no-files-found: error
+      - name: Upload acceptance diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thunderbird-task-planner-diagnostics
+          path: independent_thunderbird_task_planner/acceptance/
+          if-no-files-found: ignore
