@@ -391,12 +391,16 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
                 item("postpone:P1D").parentNode.parentNode.disabled;""") is True, 10)
             assert native_menu("""item("progress:25").dispatchEvent(new w.Event("command",{bubbles:true}));return true;""") is True
             wait(lambda: "PERCENT-COMPLETE:25" in http("GET", "/planner/test/planner-alpha.ics"), 15)
-            assert planner_dom("""const row=d.querySelector("#tasks tr[data-key]");
+            wait(lambda: planner_dom("""return [...d.querySelectorAll("#tasks tr[data-key]")]
+              .some(row=>row.textContent.includes("Alpha") && row.textContent.includes("IN-PROCESS"));""") is True, 20)
+            assert planner_dom("""const row=[...d.querySelectorAll("#tasks tr[data-key]")].find(r=>r.textContent.includes("Alpha"));
               row.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2}));
               return true;""") is True
-            wait(lambda: native_menu("""if(!item("progress:25").hasAttribute("checked"))return false;
+            wait(lambda: native_menu("""if(!item("progress:25")?.hasAttribute("checked"))return false;
               item("progress:0").dispatchEvent(new w.Event("command",{bubbles:true}));return true;""") is True, 10)
             wait(lambda: "PERCENT-COMPLETE:25" not in http("GET", "/planner/test/planner-alpha.ics"), 15)
+            wait(lambda: planner_dom("""return [...d.querySelectorAll("#tasks tr[data-key]")]
+              .some(row=>row.textContent.includes("Alpha") && !row.textContent.includes("IN-PROCESS"));""") is True, 20)
             report["checks"]["taskContextMenuUsesNativePopupLabelsAndProgressWrites"] = True
             assert planner_dom("""const rows=d.querySelectorAll("#tasks tr[data-key]");
               rows[1].dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2}));
@@ -911,6 +915,11 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             wait(advanced)
             report["checks"]["earlyCompletionReleasesTimeAndPreservesStartedEvent"] = True
     finally:
+        if client and __import__("sys").exc_info()[0]:
+            try:
+                print("Planner status at failure:", planner_dom("""return d.getElementById("status")?.textContent;"""), flush=True)
+            except Exception:
+                pass
         if client:
             try:
                 client.delete_session()
