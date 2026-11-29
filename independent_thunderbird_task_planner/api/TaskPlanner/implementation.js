@@ -139,7 +139,7 @@ function setInteger(item, name, value) {
 function taskView(item) {
   const ref = identity(item);
   return { ...ref, key: key(ref), title: item.title || "(无标题)", status: item.status || "",
-    completed: item.isCompleted, created: seconds(item.creationDate), due: seconds(item.dueDate),
+    completed: item.isCompleted, completedAt: seconds(item.completedDate), created: seconds(item.creationDate), due: seconds(item.dueDate),
     start: seconds(item.entryDate), percent: item.percentComplete,
     estimate: intProperty(item, ESTIMATE), order: intProperty(item, ORDER),
     calendarName: item.calendar.name, readOnly: !cal.acl.isCalendarWritable(item.calendar) ||
@@ -391,6 +391,9 @@ async function writeEvent(data, expected) {
   if ((existing?.icalString ?? null) !== expected ||
       (existing && existing.getProperty(OWNER) && existing.getProperty(OWNER) !== data.owner)) {
     throw Error("计划事件发生并发修改");
+  }
+  if (existing && seconds(existing.startDate) <= Math.floor(Date.now() / 1000)) {
+    throw Error("计划事件已开始，保留原事件");
   }
   const item = existing ? existing.clone() : new CalEvent();
   item.calendar = calendar;
@@ -943,6 +946,7 @@ this.TaskPlanner = class extends ExtensionAPI {
         if (!item || item.icalString !== expected.revision || item.getProperty(OWNER) !== expected.owner) {
           throw Error("计划事件发生并发修改");
         }
+        if (seconds(item.startDate) <= Math.floor(Date.now() / 1000)) throw Error("计划事件已开始，保留原事件");
         await calendar.deleteItem(item);
         if (await calendar.getItem(ref.id)) throw Error("删除后仍能读到计划事件");
       },

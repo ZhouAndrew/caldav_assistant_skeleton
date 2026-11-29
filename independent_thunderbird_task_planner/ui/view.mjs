@@ -285,7 +285,10 @@ function renderHistory() {
   const states = { blocked: "待处理", sent: "已上传", pending: data.wordpress.enabled ? "等待上传" : "未启用" };
   for (const entry of data.history) {
     const title = entry.title + (entry.sourceMissing && data.settings.deletedSource === "show" ? " · 源任务已删除" : "");
-    const row = appendRow(body, [entry.day, timeRange(entry), title, entry.reason,
+    const completion = entry.completedAt === undefined ? "" :
+      " · " + (entry.completionOrigin === "task" ? "实际完成 " : "检测到完成 ") +
+      new Date(entry.completedAt * 1000).toLocaleString();
+    const row = appendRow(body, [entry.day, timeRange(entry), title, entry.reason + completion,
       (states[entry.upload] || entry.upload) + (entry.uploadError ? " · " + entry.uploadError : "")]);
     if (targetEvent() === JSON.stringify([entry.calendarId, entry.id, ""])) {
       row.setAttribute("aria-selected", "true");

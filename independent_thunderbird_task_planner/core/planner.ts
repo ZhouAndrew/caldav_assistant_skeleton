@@ -10,6 +10,7 @@ export interface Segment extends Interval {
   readonly taskKey: string;
   readonly title: string;
   readonly ordinal: number;
+  readonly countsTowardEstimate?: boolean;
 }
 interface Unscheduled {
   readonly task: Task;
@@ -91,7 +92,8 @@ export function makeSchedule(
       return [];
     }
     const previous = started.filter(entry => entry.taskKey === task.key);
-    const seconds = estimate - previous.reduce((sum, entry) => sum + entry.end - entry.start, 0);
+    const seconds = estimate - previous.reduce((sum, entry) =>
+      sum + (entry.countsTowardEstimate === false ? 0 : entry.end - entry.start), 0);
     const ordinal = Math.max(0, ...previous.map(entry => entry.ordinal)) + 1;
     return seconds > 0 ? [{ task, seconds, ordinal }] : [];
   });

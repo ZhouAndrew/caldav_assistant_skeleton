@@ -150,7 +150,7 @@ async function updatePlan(manual = false, restore = false) {
       checkCalendar = false;
       const failures = await disarmFutureEvents({ api, state, now: currentTime, persist, verify });
       const savedPlan = state.plan;
-      if (savedPlan && boundTaskRefs().length) {
+      if (savedPlan && (boundTaskRefs().length || savedPlan.day === (await api.clock("", [])).day)) {
         const input = await readInputs(savedPlan.day, savedPlan.filter, savedPlan.settings);
         const result = await reconcile({ api, state, plan: savedPlan, input, now: currentTime, persist, manual, paused: true });
         failures.push(...result.failures);
@@ -159,7 +159,11 @@ async function updatePlan(manual = false, restore = false) {
       return;
     }
     const input = await readInputs(plan.day, plan.filter, plan.settings);
-    const signature = JSON.stringify([plan.day, plan.filter, plan.settings, input.tasks.map(task =>
+    const bound = new Set(Object.values(state.bindings).filter(binding => binding.day === plan.day)
+      .map(binding => binding.taskKey));
+    const sourceStates = input.universe.filter(task => bound.has(task.key))
+      .map(task => [task.key, task.completed, task.completedAt, task.status]).sort();
+    const signature = JSON.stringify([plan.day, plan.filter, plan.settings, sourceStates, input.tasks.map(task =>
       [task.key, task.title, task.estimate, task.effective, task.status, task.start, task.due, task.percent]), input.events.filter(event => plan.settings.avoidBusy && event.busy).map(event =>
       [event.key, event.start, event.end, event.status]).sort()]);
     if (!manual && !checkCalendar && signature === plan.reconciledSignature) return;

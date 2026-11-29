@@ -763,7 +763,24 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
               w.location.href==="chrome://calendar/content/calendar-alarm-dialog.xhtml");"""), 10)
             report["checks"]["bothNativeAlarmsFiredForSameEvent"] = True
             report["checks"]["nativeReminderWindowOpened"] = True
-            before_completion = event_data()
+            next_path = "/planner/test/planner-next.ics"
+            http("PUT", next_path, "\r\n".join([
+                "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Planner test//EN", "BEGIN:VTODO",
+                "UID:planner-next", f"DTSTAMP:{local:%Y%m%dT%H%M%SZ}", "SUMMARY:Next task",
+                "STATUS:NEEDS-ACTION", "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS:60",
+                "END:VTODO", "END:VCALENDAR", "",
+            ]))
+            refresh_calendar()
+            def scheduled(uid=None, title=None):
+                rows = re.findall(r"(?ms)^BEGIN:VEVENT\n(.*?)^END:VEVENT", event_data())
+                return next((row for row in rows if (uid is None or f"UID:{uid}\n" in row) and
+                             (title is None or f"SUMMARY:{title}\n" in row)), False)
+
+            previous_next = wait(lambda: scheduled(title="Next task"))
+            running_uid = fired[0]["id"]
+            running_event = scheduled(uid=running_uid)
+            assert running_event
+            previous_start = re.search(r"(?m)^DTSTART:(.+)$", previous_next).group(1)
             source_path = "/planner/test/planner-alpha.ics"
             source = http("GET", source_path)
             completed = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -772,9 +789,14 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             http("PUT", source_path, source)
             refresh_calendar()
             assert planner_dom("""d.querySelector('[data-page="history"]').click();return true;""") is True
-            wait(lambda: planner_dom('return d.getElementById("archives").textContent.includes("源任务已完成");') is True)
-            assert event_data() == before_completion
-            report["checks"]["sourceCompletionArchivesStartedEventWithoutRewritingIt"] = True
+            wait(lambda: planner_dom("""const history=d.getElementById("archives").textContent;
+              return history.includes("源任务已提前完成") && history.includes("实际完成");""") is True)
+            assert scheduled(uid=running_uid) == running_event
+            def advanced():
+                event = scheduled(title="Next task")
+                return event and re.search(r"(?m)^DTSTART:(.+)$", event).group(1) < previous_start
+            wait(advanced)
+            report["checks"]["earlyCompletionReleasesTimeAndPreservesStartedEvent"] = True
     finally:
         if client:
             try:

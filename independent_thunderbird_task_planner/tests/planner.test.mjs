@@ -142,7 +142,9 @@ test("bound tasks report why they exited, and unavailable calendars are not mist
   unavailable = false;
   await run([], universe, 1900, true);
   const history = Object.fromEntries(Object.values(state.history).map(entry => [entry.taskRef.id, entry]));
-  assert.equal(history.complete.reason, "源任务已完成");
+  assert.equal(history.complete.reason, "源任务已提前完成");
+  assert.equal(history.complete.completedAt, 1900);
+  assert.equal(history.complete.completionOrigin, "observed");
   assert.equal(events.get(history.complete.archiveId).status, "CONFIRMED");
   assert.match(history.cancel.reason, /源任务已取消/);
   assert.match(history.deleted.reason, /源任务已删除/);
@@ -166,4 +168,57 @@ test("new plans enable event creation, migrate old reminders and validate multip
   assert.equal(sameAlarms({ alarms: [120] }, { alarm: 120 }), true);
   assert.equal(sameAlarms({ alarms: [] }, { alarm: null }), true);
   assert.equal(sameAlarms({ alarms: [120, 300] }, { alarm: 120 }), false);
+});
+
+
+test("early completion unlocks the unused window and preserves the original event on reopen", async () => {
+  const source = task("A", 2400);
+  const next = task("B", 600);
+  const state = { bindings: {}, history: {} };
+  const events = new Map();
+  const api = {
+    getEvent: async ref => events.get(ref.id) ?? null,
+    getTask: async () => null,
+    writeEvent: async item => {
+      const saved = { ...item, revision: crypto.randomUUID(), note: "【计划事件 · 只读】" };
+      events.set(item.id, saved);
+      return saved;
+    },
+    setManaged: async () => {},
+  };
+  const settings = { ...options, target: "target", leads: [0, 60], reminders: "every",
+    retry: "auto", surplus: "cancel", external: "ask", avoidBusy: true, policy: "split" };
+  const plan = { day: "2026-11-29", settings };
+  const windows = [{ start: 1000, end: 2200 }, { start: 2400, end: 7200 }];
+  const run = (tasks, universe, now) => reconcile({ api, state, plan,
+    input: { tasks, universe, events: [], windows }, now, persist: async () => {} });
+  await run([source, next], [source, next], 900);
+  const [running, later, waiting] = [...events.values()];
+  await run([next], [{ ...source, completed: true, completedAt: 1500 }, next], 1510);
+  assert.deepEqual(events.get(running.id), running);
+  assert.equal(events.get(later.id).status, "CANCELLED");
+  assert.deepEqual(events.get(later.id).alarms, []);
+  assert.equal(state.history[running.id].end, 2200);
+  assert.equal(state.history[running.id].completedAt, 1500);
+  assert.equal(state.history[running.id].completionOrigin, "task");
+  assert.equal(events.get(waiting.id).start, 1510);
+  const oldArchive = JSON.stringify(state.history);
+  await run([source, next], [source, next], 1600);
+  assert.equal(JSON.stringify(state.history), oldArchive);
+  assert.deepEqual(events.get(running.id), running);
+  const reopened = [...events.values()].filter(event => event.title === "A" &&
+    event.status === "CONFIRMED" && event.id !== running.id);
+  assert.equal(reopened.reduce((sum, event) => sum + event.end - event.start, 0), 2400);
+});
+
+test("a delayed completion uses the recorded time when it first archives an elapsed event", async () => {
+  const binding = { uid: "started", day: "2026-11-29", taskKey: "A", calendarId: "target",
+    taskRef: { id: "A" }, ordinal: 1,
+    last: { start: 1000, end: 2000, status: "CONFIRMED", title: "A" } };
+  const state = { bindings: { started: binding }, history: {} };
+  await archiveElapsed({ state, now: 2500, persist: async () => {},
+    api: { getTask: async () => ({ completed: true, completedAt: 1700 }) } });
+  assert.equal(state.history.started.reason, "源任务已提前完成");
+  assert.equal(state.history.started.completedAt, 1700);
+  assert.equal(state.history.started.end, 2000);
 });

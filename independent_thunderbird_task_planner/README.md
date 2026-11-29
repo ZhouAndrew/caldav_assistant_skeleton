@@ -31,3 +31,11 @@ python tests/native.py --thunderbird /path/to/thunderbird --xpi /path/to/package
 测试使用独立的临时 Thunderbird 配置和本地日历数据。加上 `--check-alarm` 可验证空闲 CalDAV 请求频率、到点触发和原生提醒窗口。WordPress 单元测试覆盖接口契约、跨日和重绑拒写，以及请求已经提交但响应丢失后的去重重试。
 
 可用真实的隔离 WordPress 环境执行 `node tests/wordpress-live.mjs`。测试环境须安装 LauncherOnOS Daily Log REST 1.0.0 并绑定当天的测试文章。通过 `PLANNER_TEST_WORDPRESS` 传入包含 `fixture: true`、`site`、`user`、`password` 的 JSON。测试会向绑定的文章写入一条可识别的记录并回读。
+
+
+## 任务与事件生命周期
+
+- 编辑标题、耗时、顺序或已应用的筛选字段时，重排尚未开始的分段，并保留可复用事件的 UID。
+- 任务在开始前完成、取消、删除或退出计划筛选时，撤销未来分段的提醒。已开始的分段归档并保留原事件。
+- 提前完成的归档同时记录计划时段与实际完成时间。缺少任务完成时间时，标注检测到完成的时间。排程从当前可用时间起使用已释放的时段。
+- 重开任务后重新参与排程。既有归档保留，上一轮的已归档分段不扣减新一轮预计耗时。
