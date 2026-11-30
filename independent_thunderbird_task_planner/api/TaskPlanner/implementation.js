@@ -11,8 +11,13 @@ const { CalAlarm } = ChromeUtils.importESModule("resource:///modules/CalAlarm.sy
 const { CalTransactionManager, CalBatchTransaction } = ChromeUtils.importESModule(
   "resource:///modules/CalTransactionManager.sys.mjs"
 );
+const { CalDavMultigetSyncHandler } = ChromeUtils.importESModule(
+  "resource:///modules/caldav/CalDavRequestHandlers.sys.mjs"
+);
 const ESTIMATE = "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS";
 const ORDER = "X-ZHOUANDREW-PLANNER-ORDER";
+const EVENT_CALENDAR = "X-ZHOUANDREW-PLANNER-CALENDAR";
+const EVENT_RELATION = "X-ZHOUANDREW-PLANNER";
 const OWNER = "X-ZHOUANDREW-PLANNER-BINDING";
 const NOTE = "【计划事件 · 只读】由任务计划插件管理。请保留此标记。如需调整时间，请在插件中修改计划。";
 const FILTERS = ["all", "notstarted", "overdue", "open", "completed", "today",
@@ -20,15 +25,68 @@ const FILTERS = ["all", "notstarted", "overdue", "open", "completed", "today",
 const TYPE = Ci.calICalendar;
 const html = "http://www.w3.org/1999/xhtml";
 const verificationReads = new Map();
+const pendingRefreshes = new Map();
 const itemReadChangeLog = {
   QueryInterface: ChromeUtils.generateQI(["calIGenericOperationListener"]),
   onResult() {},
 };
 
+// This private realm cannot be matched by a WordPress HTTP authentication prompt.
+const wordpressOrigin = "chrome://messenger";
+const wordpressRealm = "Thunderbird Task Planner · WordPress";
+
+async function wordpressLogin() {
+  const logins = await Services.logins.searchLoginsAsync({
+    origin: wordpressOrigin, httpRealm: wordpressRealm,
+  });
+  if (logins.length > 1) throw Error("Thunderbird 密码管理器中有重复的任务计划凭据");
+  return logins[0] ?? null;
+}
+
+async function saveWordPressLogin(credential) {
+  const previous = await wordpressLogin();
+  if (!credential) {
+    if (previous) await Services.logins.removeLoginAsync(previous);
+  } else {
+    const login = Cc["@mozilla.org/login-manager/loginInfo;1"].createInstance(Ci.nsILoginInfo);
+    login.init(wordpressOrigin, null, wordpressRealm, credential.scope, credential.password, "", "");
+    if (previous) await Services.logins.modifyLoginAsync(previous, login);
+    else await Services.logins.addLoginAsync(login);
+  }
+  const stored = await wordpressLogin();
+  if (credential ? stored?.username !== credential.scope || stored.password !== credential.password : stored) {
+    throw Error("Thunderbird 密码管理器回读校验失败");
+  }
+}
+
 function mainWindow() {
   const win = Services.wm.getMostRecentWindow("mail:3pane");
   if (!win) throw Error("Thunderbird 主窗口尚未就绪");
   return win;
+}
+
+async function addWordPressCertificateException(site) {
+  const uri = Services.io.newURI(site);
+  if (uri.scheme !== "https" || uri.userPass || uri.pathQueryRef !== "/") {
+    throw Error("证书例外仅适用于当前 WordPress HTTPS 站点");
+  }
+  const params = { location: uri.prePath, prefetchCert: true, exceptionAdded: false };
+  const dialog = mainWindow().openDialog("chrome://pippki/content/exceptionDialog.xhtml", "",
+    "chrome,centerscreen,dependent", params);
+  if (!dialog) throw Error("无法打开 Thunderbird 证书窗口");
+  dialog.addEventListener("load", () => {
+    const location = dialog.document.getElementById("locationTextBox");
+    if (location) location.readOnly = true;
+  }, { once: true });
+  await new Promise(resolve => {
+    function closed(window) {
+      if (window !== dialog) return;
+      Services.obs.removeObserver(closed, "domwindowclosed");
+      resolve();
+    }
+    Services.obs.addObserver(closed, "domwindowclosed");
+  });
+  return params.exceptionAdded;
 }
 
 function calendarById(id) {
@@ -80,10 +138,44 @@ function setInteger(item, name, value) {
   else throw Error("请输入正整数");
 }
 
+function taggedEventRelation(relation) {
+  return String(relation.getParameter(EVENT_RELATION)).toUpperCase() === "TRUE";
+}
+
+const eventLinkKey = (id, calendarId = "") => JSON.stringify([calendarId, id]);
+
+function eventLink(relation) {
+  return { id: relation.relId, calendarId: relation.getParameter(EVENT_CALENDAR) || "" };
+}
+
+function relationKey(relation) {
+  const { id, calendarId } = eventLink(relation);
+  return eventLinkKey(id, calendarId);
+}
+
+async function findLinkedEvents(id, sources) {
+  const matches = await Promise.allSettled(sources.map(calendar => calendar.getItem(id)));
+  return {
+    events: matches.flatMap(match => match.status === "fulfilled" && match.value?.isEvent() ? [match.value] : []),
+    complete: matches.every(match => match.status === "fulfilled"),
+  };
+}
+
+async function eventLinkCalendars(ids) {
+  const sources = calendars().filter(calendar => calendar.getProperty("capabilities.events.supported") !== false);
+  return Promise.all(ids.map(async id => {
+    const matches = await findLinkedEvents(id, sources);
+    return [id, matches.complete ? matches.events.map(event => event.calendar.id) : []];
+  }));
+}
+
 function taskView(item) {
   const ref = identity(item);
   return { ...ref, key: key(ref), title: item.title || "(无标题)", status: item.status || "",
-    completed: item.isCompleted, created: seconds(item.creationDate), due: seconds(item.dueDate),
+    completed: item.isCompleted, completedAt: seconds(item.completedDate), created: seconds(item.creationDate), due: seconds(item.dueDate),
+    start: seconds(item.entryDate), percent: item.percentComplete,
+    eventLinks: item.getRelations().filter(relation => relation.relId &&
+      (taggedEventRelation(relation) || String(relation.relType).toUpperCase() === "SIBLING")).map(eventLink),
     estimate: intProperty(item, ESTIMATE), order: intProperty(item, ORDER),
     calendarName: item.calendar.name, readOnly: !cal.acl.isCalendarWritable(item.calendar) ||
       !cal.acl.userCanModifyItem(item) };
@@ -91,11 +183,13 @@ function taskView(item) {
 
 function eventView(item) {
   const ref = identity(item);
-  const alarm = item.getAlarms().find(a => a.related === Ci.calIAlarm.ALARM_RELATED_START);
+  const alarms = item.getAlarms()
+    .filter(alarm => alarm.action === "DISPLAY" && alarm.related === Ci.calIAlarm.ALARM_RELATED_START && alarm.offset)
+    .map(alarm => -alarm.offset.inSeconds).sort((a, b) => a - b);
   return { ...ref, key: key(ref), title: item.title || "(无标题)", start: seconds(item.startDate),
     end: seconds(item.endDate), allDay: item.startDate?.isDate ?? false, busy: item.getProperty("TRANSP") !== "TRANSPARENT",
     status: item.status || "", owner: item.getProperty(OWNER) || "", note: String(item.getProperty("DESCRIPTION") || ""),
-    alarm: alarm ? -alarm.offset.inSeconds : null, revision: item.icalString,
+    alarms, alarmCount: item.getAlarms().length, revision: item.icalString,
     calendarName: item.calendar.name, color: item.calendar.getProperty("color") || "" };
 }
 
@@ -193,6 +287,112 @@ async function events(query) {
   return results.flat().map(eventView);
 }
 
+function refreshCalendar(calendar) {
+  if (pendingRefreshes.has(calendar.id)) return pendingRefreshes.get(calendar.id);
+  const refresh = new Promise((resolve, reject) => {
+    let finished = false;
+    const finish = error => {
+      if (finished) return;
+      finished = true;
+      timer.cancel();
+      calendar.removeObserver(observer);
+      if (error) reject(error);
+      else resolve();
+    };
+    const observer = {
+      QueryInterface: ChromeUtils.generateQI(["calIObserver"]),
+      onStartBatch() {}, onEndBatch() {},
+      onAddItem() {}, onModifyItem() {}, onDeleteItem() {},
+      onPropertyChanged() {}, onPropertyDeleting() {},
+      onLoad() { finish(); },
+      onError() { finish(Error("日历请求失败")); },
+    };
+    const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+    timer.initWithCallback(() => finish(Error("等待日历刷新超时")), 15000, Ci.nsITimer.TYPE_ONE_SHOT);
+    calendar.addObserver(observer);
+    Promise.resolve().then(() => calendar.refresh()).catch(finish);
+  }).finally(() => pendingRefreshes.delete(calendar.id));
+  pendingRefreshes.set(calendar.id, refresh);
+  return refresh;
+}
+
+async function refreshEventCalendars(ids, target, sourceIds) {
+  const calendarsById = new Map(chooseCalendars(ids).map(calendar => [calendar.id, calendar]));
+  for (const id of [target, ...sourceIds]) {
+    const calendar = id && cal.manager.getCalendarById(id);
+    if (calendar && !calendar.getProperty("disabled")) calendarsById.set(id, calendar);
+  }
+  const sources = new Set(sourceIds);
+  const refreshable = [...calendarsById.values()].filter(calendar => calendar.canRefresh &&
+    (sources.has(calendar.id) || calendar.getProperty("capabilities.events.supported") !== false));
+  return refreshCalendars(refreshable);
+}
+
+async function refreshBoundTasks(calendar, ids) {
+  online(calendar);
+  const provider = calendar.wrappedJSObject?.mUncachedCalendar?.wrappedJSObject;
+  if (calendar.type !== "caldav" || !provider?.isCached) return;
+
+  const items = await Promise.all(ids.map(id => calendar.getItem(id)));
+  const paths = items.filter(item => item?.isTodo()).map(item =>
+    provider.ensureDecodedPath(provider.makeUri(provider.getItemLocationPath(item)).pathQueryRef));
+  if (!paths.length) return;
+
+  // A whole-calendar reload makes Thunderbird rebuild already-fired alarms.
+  // The native multiget updates only these cached tasks and does not emit onLoad.
+  const base = provider.makeUri();
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+      timer.initWithCallback(() => reject(Error("源任务回读超时")), 15000, Ci.nsITimer.TYPE_ONE_SHOT);
+      const listener = {
+        QueryInterface: ChromeUtils.generateQI(["calIGenericOperationListener"]),
+        onResult(operation) {
+          if (operation?.isPending) return;
+          if (!operation || Components.isSuccessCode(operation.status)) resolve();
+          else reject(Error("源任务回读失败"));
+        },
+      };
+      new CalDavMultigetSyncHandler(paths, provider, base, null, false, null, listener).doMultiGet();
+    });
+  } finally {
+    timer?.cancel();
+  }
+}
+
+async function refreshTaskSources(refs) {
+  const groups = new Map();
+  for (const ref of refs) {
+    if (!groups.has(ref.calendarId)) groups.set(ref.calendarId, new Set());
+    groups.get(ref.calendarId).add(ref.id);
+  }
+  const errors = await Promise.all([...groups].map(async ([id, ids]) => {
+    const calendar = cal.manager.getCalendarById(id);
+    if (!calendar || calendar.getProperty("disabled")) return "源任务日历暂不可用";
+    try {
+      await refreshBoundTasks(calendar, [...ids]);
+      return "";
+    } catch (error) {
+      return calendar.name + "：" + (error.message || "刷新失败");
+    }
+  }));
+  return errors.filter(Boolean);
+}
+
+async function refreshCalendars(calendars) {
+  const errors = await Promise.all(calendars.map(async calendar => {
+    try {
+      online(calendar);
+      await refreshCalendar(calendar);
+      return "";
+    } catch (error) {
+      return calendar.name + "：" + (error.message || "刷新失败");
+    }
+  }));
+  return errors.filter(Boolean);
+}
+
 async function setOrder(ref, value, expected) {
   const calendar = calendarById(ref.calendarId);
   online(calendar);
@@ -227,6 +427,9 @@ async function writeEvent(data, expected) {
       (existing && existing.getProperty(OWNER) && existing.getProperty(OWNER) !== data.owner)) {
     throw Error("计划事件发生并发修改");
   }
+  if (existing && seconds(existing.startDate) <= Math.floor(Date.now() / 1000)) {
+    throw Error("计划事件已开始，保留原事件");
+  }
   const item = existing ? existing.clone() : new CalEvent();
   item.calendar = calendar;
   item.id = data.id;
@@ -238,13 +441,13 @@ async function writeEvent(data, expected) {
   item.setProperty("DESCRIPTION", NOTE);
   item.setProperty("TRANSP", item.status === "CANCELLED" ? "TRANSPARENT" : "OPAQUE");
   item.clearAlarms();
-  if (data.alarm !== null) {
+  for (const lead of data.alarms) {
     const alarm = new CalAlarm();
     alarm.action = "DISPLAY";
     alarm.description = data.title;
     alarm.related = Ci.calIAlarm.ALARM_RELATED_START;
     const offset = cal.createDuration();
-    offset.inSeconds = -data.alarm;
+    offset.inSeconds = -lead;
     alarm.offset = offset;
     item.addAlarm(alarm);
   }
@@ -253,11 +456,32 @@ async function writeEvent(data, expected) {
   const saved = await authoritative(calendar, data, await findItem(calendar, data));
   if (!saved) throw Error("找不到写入后的计划事件");
   const result = eventView(saved);
-  if (["id", "calendarId", "owner", "title", "start", "end", "alarm", "status"]
-    .some(property => result[property] !== data[property]) || !result.note.includes(NOTE)) {
+  if (["id", "calendarId", "owner", "title", "start", "end", "status"]
+    .some(property => result[property] !== data[property]) ||
+      JSON.stringify(result.alarms) !== JSON.stringify(data.alarms) ||
+      saved.getAlarms().length !== data.alarms.length || !result.note.includes(NOTE)) {
     throw Error("计划事件回读不一致");
   }
   return result;
+}
+
+async function clearEventAlarms(ref, expected) {
+  const calendar = calendarById(ref.calendarId);
+  online(calendar);
+  const existing = await authoritative(calendar, ref, await findItem(calendar, ref));
+  if (!existing) return null;
+  const view = eventView(existing);
+  if (view.owner !== ref.id || view.revision !== expected) throw Error("计划事件发生并发修改");
+  if (view.start <= Math.floor(Date.now() / 1000) || !view.alarmCount) return view;
+  if (!cal.acl.isCalendarWritable(calendar)) throw Error("计划日历不可写");
+  const item = existing.clone();
+  item.clearAlarms();
+  await calendar.modifyItem(item, existing);
+  const saved = await authoritative(calendar, ref, await findItem(calendar, ref));
+  if (!saved || saved.getProperty(OWNER) !== ref.id || saved.getAlarms().length) {
+    throw Error("撤销提醒后回读不一致");
+  }
+  return eventView(saved);
 }
 
 function field(doc, tag, text = "") {
@@ -308,13 +532,11 @@ function installEditor(win, owner) {
   const originalEventRelations = new Set();
   const pendingEventRelations = new Map();
   const unlinked = new Set();
-  const RELATION = "X-ZHOUANDREW-PLANNER";
-  const tagged = relation => String(relation.getParameter(RELATION)).toUpperCase() === "TRUE";
-  const isEventRelation = relation => tagged(relation) || originalEventRelations.has(relation.icalString);
+  const isEventRelation = relation => taggedEventRelation(relation) || originalEventRelations.has(relation.icalString);
   for (const relation of item.getRelations()) {
     const id = relation.relId;
-    if (tagged(relation)) {
-      links.set(id, { id, title: id });
+    if (taggedEventRelation(relation)) {
+      links.set(relationKey(relation), { ...eventLink(relation), title: id });
     } else if (String(relation.relType).toUpperCase() === "SIBLING") {
       const candidates = pendingEventRelations.get(id) || [];
       candidates.push(relation.icalString);
@@ -344,20 +566,19 @@ function installEditor(win, owner) {
   const results = field(doc, "div");
   const apply = field(doc, "button", "添加所选事件");
   const checked = new Map();
-  const resolved = new Map();
   let serial = 0;
   const writable = win.mode !== "view" && cal.acl.isCalendarWritable(item.calendar) &&
     (!item.id || cal.acl.userCanModifyItem(item));
   let linksDirty = false;
   const initialEstimate = [minutes.value, secondsInput.value].join(":");
   function renderLinks() {
-    list.replaceChildren(...[...links.values()].map(event => {
-      const entry = field(doc, "li", resolved.get(event.id) || event.title);
+    list.replaceChildren(...[...links].map(([linkKey, event]) => {
+      const entry = field(doc, "li", event.title);
       if (writable) {
         const remove = field(doc, "button", "移除关联");
         remove.addEventListener("click", () => {
-          links.delete(event.id);
-          unlinked.add(event.id);
+          links.delete(linkKey);
+          unlinked.add(linkKey);
           linksDirty = true;
           win.updateParentSaveControls?.();
           renderLinks();
@@ -381,18 +602,22 @@ function installEditor(win, owner) {
       const seen = new Set();
       const rows = [];
       for (const event of found.sort((a, b) => a.start - b.start)) {
-        if (seen.has(event.id) || owner.isManaged(event) || !event.title.toLocaleLowerCase().includes(query)) continue;
-        seen.add(event.id);
+        const linkKey = eventLinkKey(event.id, event.calendarId);
+        if (seen.has(linkKey) || owner.isManaged(event) || !event.title.toLocaleLowerCase().includes(query)) continue;
+        seen.add(linkKey);
         const check = field(doc, "input");
         check.type = "checkbox";
-        check.disabled = links.has(event.id);
-        check.checked = check.disabled || checked.has(event.id);
+        const legacy = links.get(eventLinkKey(event.id));
+        check.disabled = links.has(linkKey) || (legacy?.resolvedCalendarId === event.calendarId);
+        check.checked = check.disabled || checked.has(linkKey);
         check.onchange = () => {
-          if (check.checked) checked.set(event.id, event);
-          else checked.delete(event.id);
+          if (check.checked) checked.set(linkKey, event);
+          else checked.delete(linkKey);
           apply.textContent = checked.size ? "添加 " + checked.size + " 项" : "添加所选事件";
         };
-        const fmt = value => new Date(value * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+        const fmt = value => new Date(value * 1000).toLocaleString(undefined, {
+          timeZone: cal.dtz.defaultTimezone.tzid, dateStyle: "short", timeStyle: "short",
+        });
         const timing = event.allDay ? "全天 · " + dateInput(event.start) : fmt(event.start) + " – " + fmt(event.end);
         const row = field(doc, "div");
         row.append(label(event.title + " · " + timing + " · " + event.calendarName +
@@ -411,9 +636,11 @@ function installEditor(win, owner) {
     if (!picker.hidden) refreshEvents();
   };
   apply.onclick = () => {
-    for (const [uid, event] of checked) {
-      links.set(uid, event);
-      unlinked.delete(uid);
+    for (const [linkKey, event] of checked) {
+      const legacyKey = eventLinkKey(event.id);
+      if (links.delete(legacyKey)) unlinked.add(legacyKey);
+      links.set(linkKey, event);
+      unlinked.delete(linkKey);
     }
     if (checked.size) linksDirty = true;
     checked.clear();
@@ -427,16 +654,26 @@ function installEditor(win, owner) {
   doc.getElementById("event-grid-tabs").insertBefore(tab, doc.getElementById("event-grid-tab-attendees"));
   doc.getElementById("event-grid-tabpanels").insertBefore(panel, doc.getElementById("event-grid-tabpanel-attendees"));
   renderLinks();
-  for (const id of new Set([...links.keys(), ...pendingEventRelations.keys()])) {
-    Promise.allSettled(calendars().map(calendar => calendar.getItem(id))).then(found => {
-      if (win.closed) return;
-      const matching = found.filter(result => result.status === "fulfilled" && result.value?.isEvent());
-      if (matching.length !== 1) return;
-      const { title } = matching[0].value;
-      for (const relation of pendingEventRelations.get(id) || []) originalEventRelations.add(relation);
-      if (!unlinked.has(id) && !links.has(id)) links.set(id, { id, title });
-      resolved.set(id, title);
+  const available = calendars();
+  const lookups = new Map(links);
+  for (const id of pendingEventRelations.keys()) {
+    const legacyKey = eventLinkKey(id);
+    if (!lookups.has(legacyKey)) lookups.set(legacyKey, { id, calendarId: "" });
+  }
+  for (const [linkKey, link] of lookups) {
+    const sources = link.calendarId ? available.filter(calendar => calendar.id === link.calendarId) : available;
+    findLinkedEvents(link.id, sources).then(({ events: matches, complete }) => {
+      if (win.closed || unlinked.has(linkKey)) return;
+      if (!link.calendarId && matches.length) {
+        for (const relation of pendingEventRelations.get(link.id) || []) originalEventRelations.add(relation);
+      }
+      if (!links.has(linkKey) && !matches.length) return;
+      const resolved = complete && matches.length === 1 ? matches[0] : null;
+      const title = resolved ? resolved.title :
+        link.id + (matches.length > 1 ? " · UID 重复，请重新选择日历" : " · 找不到关联事件");
+      links.set(linkKey, { ...link, title, resolvedCalendarId: resolved?.calendar.id });
       renderLinks();
+      if (!picker.hidden) refreshEvents();
     });
   }
 
@@ -461,20 +698,20 @@ function installEditor(win, owner) {
     if (linksDirty) {
       const existing = edited.getRelations();
       const kept = existing.filter(relation =>
-        !unlinked.has(relation.relId) || !isEventRelation(relation));
+        !unlinked.has(relationKey(relation)) || !isEventRelation(relation));
       if (kept.length !== existing.length) {
         // Thunderbird removes by UID and RELTYPE, which can also match an unrelated record.
         edited.removeAllRelations();
         for (const relation of kept) edited.addRelation(relation);
       }
-      const ids = new Set(kept.filter(isEventRelation)
-        .map(relation => relation.relId));
-      for (const event of links.values()) {
-        if (ids.has(event.id)) continue;
+      const existingKeys = new Set(kept.filter(isEventRelation).map(relationKey));
+      for (const [linkKey, event] of links) {
+        if (existingKeys.has(linkKey)) continue;
         const relation = new CalRelation();
         relation.relId = event.id;
         relation.relType = "SIBLING";
-        relation.setParameter(RELATION, "TRUE");
+        relation.setParameter(EVENT_RELATION, "TRUE");
+        if (event.calendarId) relation.setParameter(EVENT_CALENDAR, event.calendarId);
         edited.addRelation(relation);
       }
     }
@@ -505,6 +742,206 @@ function installEditor(win, owner) {
   win.addEventListener("unload", cleanup, { once: true });
 }
 
+const progressChoices = [0, 25, 50, 75, 100];
+const priorityChoices = [[0, "none"], [9, "low"], [5, "normal"], [1, "high"]];
+const postponeChoices = [["PT1H", "1hour"], ["P1D", "1day"], ["P1W", "1week"]];
+const rowPopups = new WeakMap();
+
+function mayCut(item) {
+  return cal.acl.isCalendarWritable(item.calendar) && cal.acl.userCanDeleteItemsFromCalendar(item.calendar);
+}
+
+const conversionCommands = {
+  "convert-message": "calendarMailButtonDNDObserver",
+  "convert-event": "calendarCalendarButtonDNDObserver",
+  "convert-task": "calendarTaskButtonDNDObserver",
+};
+
+function mayEdit(item) {
+  return cal.acl.isCalendarWritable(item.calendar) && cal.acl.userCanModifyItem(item) &&
+    !(item.calendar.supportsScheduling && item.calendar.getSchedulingSupport().isInvitation(item));
+}
+
+async function openRowPopup(win, item, options, managed) {
+  const doc = win.document;
+  rowPopups.get(win)?.(null);
+  const popup = doc.createXULElement("menupopup");
+  popup.id = "task-planner-native-menu";
+  popup.className = "no-icon-menupopup";
+  const translations = [];
+  let resolve;
+  const finished = new Promise(done => { resolve = done; });
+  const cleanup = result => {
+    if (rowPopups.get(win) !== cleanup) return;
+    rowPopups.delete(win);
+    win.removeEventListener("unload", unload);
+    popup.remove();
+    resolve(result);
+  };
+  const unload = () => cleanup(null);
+  const separator = () => popup.append(doc.createXULElement("menuseparator"));
+  const add = (parent, command, label, { l10n = true, disabled = false, checked } = {}) => {
+    const row = doc.createXULElement(command ? "menuitem" : "menu");
+    if (l10n) {
+      row.setAttribute("data-l10n-id", label);
+      translations.push(row);
+    } else {
+      row.setAttribute("label", label);
+    }
+    if (disabled) row.setAttribute("disabled", "true");
+    if (checked !== undefined) {
+      row.setAttribute("type", "checkbox");
+      row.setAttribute("autocheck", "false");
+      if (checked) row.setAttribute("checked", "true");
+    }
+    if (command) {
+      row.dataset.plannerCommand = command;
+      row.addEventListener("command", () => cleanup(command), { once: true });
+    }
+    parent.append(row);
+    return row;
+  };
+  const submenu = (label, settings) => {
+    const menu = add(popup, null, label, settings);
+    const list = doc.createXULElement("menupopup");
+    list.className = "no-icon-menupopup";
+    menu.append(list);
+    return list;
+  };
+
+  const task = item.isTodo();
+  const editable = !managed && mayEdit(item);
+  add(popup, "open", task ? "calendar-context-open-task" : "calendar-context-open-event");
+  if (managed && options.hasSource) add(popup, "source", "打开源任务", { l10n: false });
+  if (!managed && !task) add(popup, "edit", "calendar-item-context-menu-modify-menuitem", { disabled: !editable });
+  separator();
+  add(popup, "cut", "calendar-context-cut", { disabled: managed || !mayCut(item) });
+  add(popup, "copy", "calendar-context-copy");
+  add(popup, "paste", "calendar-context-paste", { disabled: !win.canPaste() });
+  if (!managed) {
+    if (task) {
+      separator();
+      add(popup, "toggle", "calendar-task-mark-completed", { disabled: !editable, checked: item.isCompleted });
+      const progress = submenu("calendar-context-progress", { disabled: !editable });
+      for (const percent of progressChoices) {
+        add(progress, "progress:" + percent, "calendar-progress-level-" + percent, { checked: item.percentComplete === percent });
+      }
+      const priority = submenu("calendar-task-change-priority", { disabled: !editable });
+      for (const [value, label] of priorityChoices) {
+        add(priority, "priority:" + value, "calendar-priority-" + label, { checked: item.priority === value });
+      }
+      const postpone = submenu("calendar-context-postpone", { disabled: !editable || !(item.entryDate || item.dueDate) });
+      for (const [duration, label] of postponeChoices) {
+        add(postpone, "postpone:" + duration, "calendar-context-postpone-" + label);
+      }
+    }
+  }
+  separator();
+  const conversion = submenu("calendar-context-convert-menu");
+  add(conversion, "convert-message", "calendar-context-convert-to-message");
+  add(conversion, task ? "convert-event" : "convert-task",
+    task ? "calendar-context-convert-to-event" : "calendar-context-convert-to-task");
+  if (!managed) {
+    separator();
+    add(popup, "delete", task ? "calendar-context-delete-task" : "calendar-context-delete-event", {
+      disabled: !editable || !cal.acl.userCanDeleteItemsFromCalendar(item.calendar),
+    });
+    if (task && options.order) {
+      separator();
+      const order = submenu("任务排序", { l10n: false, disabled: !editable });
+      for (const [key, label, command] of [["edit", "编辑排序号", "order"], ["up", "上移", "up"], ["down", "下移", "down"]]) {
+        add(order, command, label, { l10n: false, disabled: !options.order[key] });
+      }
+    }
+  }
+  rowPopups.set(win, cleanup);
+  win.addEventListener("unload", unload, { once: true });
+  popup.addEventListener("popuphidden", event => {
+    if (event.target === popup) win.setTimeout(() => cleanup(null), 0);
+  });
+  doc.getElementById("calendar-popupset").append(popup);
+  try {
+    await doc.l10n.translateElements(translations);
+    if (popup.isConnected) popup.openPopupAtScreen(options.x, options.y, true);
+  } catch (error) {
+    cleanup(null);
+    throw error;
+  }
+  return finished;
+}
+
+async function executeRowCommand(win, ref, item, command, managed) {
+  if (command === "open") {
+    if (item.isTodo() && !managed) win.modifyEventWithDialog(item, true);
+    else win.openEventDialogForViewing(item, null);
+    return;
+  }
+  if (command === "copy" || Object.hasOwn(conversionCommands, command)) {
+    // A duplicate of a planner event must not inherit its ownership or reminders.
+    const source = managed ? item.clone() : item;
+    if (managed) {
+      source.deleteProperty(OWNER);
+      const description = String(source.getProperty("DESCRIPTION") || "");
+      source.setProperty("DESCRIPTION", description.split(/\r?\n/).filter(line => line !== NOTE).join("\n"));
+      source.clearAlarms();
+    }
+    if (command === "copy") win.copyToClipboard([source]);
+    else if (command === "convert-task" ? item.isEvent() : command !== "convert-event" || item.isTodo()) {
+      await win[conversionCommands[command]].onDropItems([source]);
+    } else throw Error("此项目不支持所选转换");
+    return;
+  }
+  if (managed) throw Error("计划事件只能查看");
+  if (command === "cut") {
+    if (!mayCut(item)) throw Error("任务或事件不可剪切");
+    online(item.calendar);
+    win.cutToClipboard([item]);
+    return;
+  }
+  const calendar = item.calendar;
+  if (!mayEdit(item)) throw Error("任务或事件不可编辑");
+  if (command === "edit") {
+    win.modifyEventWithDialog(item, true);
+    return;
+  }
+  online(calendar);
+  if (command === "delete" && cal.acl.userCanDeleteItemsFromCalendar(calendar)) {
+    // Let Thunderbird apply its own confirmation, recurrence and attendance rules.
+    win.calendarViewController.deleteOccurrences([item], false, false);
+    return;
+  }
+  if (!item.isTodo()) throw Error("此操作仅适用于任务");
+  const original = await authoritative(calendar, ref, item);
+  if (!original?.isTodo() || !mayEdit(original)) throw Error("任务已不存在或不可编辑");
+  const updated = original.clone();
+  const [action, value] = command.split(":");
+  let properties;
+  if (action === "toggle" || (action === "progress" && progressChoices.includes(Number(value)))) {
+    const percent = action === "toggle" ? (original.isCompleted ? 0 : 100) : Number(value);
+    updated.percentComplete = percent;
+    if (percent === 0 || percent === 100) updated.isCompleted = percent === 100;
+    else {
+      updated.status = "IN-PROCESS";
+      updated.completedDate = null;
+    }
+    properties = task => [task.percentComplete, task.isCompleted, task.status];
+  } else if (action === "priority" && priorityChoices.some(([priority]) => priority === Number(value))) {
+    updated.priority = Number(value);
+    properties = task => [task.priority];
+  } else if (action === "postpone" && postponeChoices.some(([duration]) => duration === value) &&
+      (original.entryDate || original.dueDate)) {
+    cal.item.shiftOffset(updated, cal.createDuration(value));
+    properties = task => [task.entryDate?.icalString, task.dueDate?.icalString];
+  } else {
+    throw Error("此任务不支持该操作");
+  }
+  await win.doTransaction("modify", updated, calendar, original, null);
+  const stored = await authoritative(calendar, ref, await findItem(calendar, ref));
+  if (!stored || JSON.stringify(properties(stored)) !== JSON.stringify(properties(updated))) {
+    throw Error("任务修改后的日历回读不一致");
+  }
+}
+
 this.TaskPlanner = class extends ExtensionAPI {
   managed = new Set();
   subscribers = new Set();
@@ -516,7 +953,7 @@ this.TaskPlanner = class extends ExtensionAPI {
   isManaged(item) {
     if (!item) return false;
     if (typeof item.isEvent === "function") {
-      return item.isEvent() && (this.managed.has(key(identity(item))) || Boolean(item.getProperty(OWNER)) ||
+      return item.isEvent() && ((item.calendar && this.managed.has(key(identity(item)))) || Boolean(item.getProperty(OWNER)) ||
         String(item.getProperty("DESCRIPTION") || "").split(/\r?\n/).includes(NOTE));
     }
     return this.managed.has(item.key) || Boolean(item.owner) || item.note?.split(/\r?\n/).includes(NOTE);
@@ -533,7 +970,10 @@ this.TaskPlanner = class extends ExtensionAPI {
       if (!verificationReads.has(calendar?.id)) this.emit({ kind: "load" });
     },
     onAddItem: item => this.changed(item),
-    onModifyItem: item => this.changed(item),
+    onModifyItem: (item, previous) => {
+      this.changed(item);
+      if (previous?.isTodo() && key(identity(previous)) !== key(identity(item))) this.changed(previous);
+    },
     onDeleteItem: item => this.changed(item),
   };
 
@@ -550,7 +990,8 @@ this.TaskPlanner = class extends ExtensionAPI {
 
   changed(item) {
     const ref = identity(item);
-    this.emit({ kind: item.isTodo() ? "task" : "event", key: key(ref) });
+    this.emit({ kind: item.isTodo() ? "task" : "event", key: key(ref),
+      ...(item.isTodo() ? { task: ref } : {}) });
   }
 
   observeCalendar(calendar) {
@@ -648,7 +1089,7 @@ this.TaskPlanner = class extends ExtensionAPI {
       }, 0), { once: true });
     };
     Services.obs.addObserver(this.documentObserver, "document-element-inserted");
-    this.networkObserver = () => this.emit({ kind: "load" });
+    this.networkObserver = () => this.emit({ kind: "network" });
     Services.obs.addObserver(this.networkObserver, "network:offline-status-changed");
     this.transactionGuards = [CalTransactionManager.prototype, CalBatchTransaction.prototype].map(prototype => {
       const commit = prototype.commit;
@@ -656,10 +1097,9 @@ this.TaskPlanner = class extends ExtensionAPI {
       const wrapper = async function (transaction, ...args) {
         const locked = [transaction.item, transaction.oldItem].find(item => extension.isManaged(item));
         if (locked) {
-          const value = key(identity(locked));
-          if (Services.prompt.confirm(mainWindow(), "计划事件 · 只读",
+          if (locked.calendar && Services.prompt.confirm(mainWindow(), "计划事件 · 只读",
               "此事件由任务计划插件管理。是否打开对应计划？")) {
-            for (const fire of extension.navigation) fire.async(value).catch(() => {});
+            for (const fire of extension.navigation) fire.async(key(identity(locked))).catch(() => {});
           }
           throw Components.Exception("计划事件为只读", Cr.NS_ERROR_ABORT);
         }
@@ -672,6 +1112,7 @@ this.TaskPlanner = class extends ExtensionAPI {
 
   onShutdown() {
     if (!this.active) return;
+    for (const win of this.windows.keys()) rowPopups.get(win)?.(null);
     for (const cleanup of [...this.editors]) cleanup();
     for (const win of [...this.windows.keys()]) this.detachWindow(win);
     for (const calendar of this.observed) calendar.removeObserver(this.calendarObserver);
@@ -690,7 +1131,7 @@ this.TaskPlanner = class extends ExtensionAPI {
     return { TaskPlanner: {
       activate: async () => this.activate(),
       calendars: async () => calendars().map(c => ({
-        id: c.id, name: c.name, writable: cal.acl.isCalendarWritable(c) &&
+        id: c.id, name: c.name, color: c.getProperty("color") || "", writable: cal.acl.isCalendarWritable(c) &&
           cal.acl.userCanAddItemsToCalendar(c) && c.getProperty("capabilities.events.supported") !== false,
       })),
       nativeFilter: async () => {
@@ -711,15 +1152,44 @@ this.TaskPlanner = class extends ExtensionAPI {
           if (midnight) value.day++;
           return seconds(value);
         });
-        return { day: today, values };
+        return { day: today, values, timeZone: cal.dtz.defaultTimezone.tzid };
       },
-      tasks, events,
+      tasks, events, eventLinkCalendars, refreshEventCalendars, refreshTaskSources,
       getTask: async ref => {
         const calendar = calendarById(ref.calendarId);
+        if (calendar.getProperty("disabled")) throw Error("源任务日历暂不可用");
         const item = await findItem(calendar, ref);
+        if (!item) online(calendar);
         return item?.isTodo() ? taskView(item) : null;
       },
       setOrder,
+      rowMenu: async (ref, options) => {
+        const item = await findItem(calendarById(ref.calendarId), ref);
+        if (!item) throw Error("找不到此任务或事件");
+        return openRowPopup(mainWindow(), item, options, this.isManaged(item));
+      },
+      rowMenuCommand: async (ref, command) => {
+        const win = mainWindow();
+        if (command === "paste") {
+          if (!win.canPaste()) throw Error("剪贴板没有可粘贴的日历项目，或当前没有可写日历");
+          // Pasting a dated item uses the native calendar's selected day. The
+          // planner can be opened before Thunderbird has initialized that view.
+          try {
+            const view = win.currentView();
+            if (!view?.selectedDay) {
+              win.switchToView(view ? view.id.replace(/-view$/, "") : "month");
+              if (!win.currentView()?.selectedDay) win.currentView()?.goToDay(cal.dtz.now());
+            }
+            win.pasteFromClipboard();
+          } catch (error) {
+            throw Error("无法在 Thunderbird 中粘贴：" + (error.message || String(error)));
+          }
+          return;
+        }
+        const item = await findItem(calendarById(ref.calendarId), ref);
+        if (!item) throw Error("找不到此任务或事件");
+        await executeRowCommand(win, ref, item, command, this.isManaged(item));
+      },
       openItem: async ref => {
         const item = await findItem(calendarById(ref.calendarId), ref);
         if (!item) throw Error("找不到此任务或事件");
@@ -727,6 +1197,12 @@ this.TaskPlanner = class extends ExtensionAPI {
         if (this.isManaged(item)) win.openEventDialogForViewing(item, null);
         else win.modifyEventWithDialog(item, false);
       },
+      getWordPressLogin: async () => {
+        const login = await wordpressLogin();
+        return login ? { scope: login.username, password: login.password } : null;
+      },
+      setWordPressLogin: saveWordPressLogin,
+      addWordPressCertificateException,
       setManaged: async keys => { this.managed = new Set(keys); },
       getEvent: async (ref, verify) => {
         const calendar = calendarById(ref.calendarId);
@@ -736,6 +1212,8 @@ this.TaskPlanner = class extends ExtensionAPI {
         return item?.isEvent() ? eventView(item) : null;
       },
       writeEvent,
+      clearEventAlarms,
+      calendarOffline: async id => Services.io.offline && cal.manager.getCalendarById(id)?.type === "caldav",
       deleteEvent: async (ref, expected) => {
         const calendar = calendarById(ref.calendarId);
         online(calendar);
@@ -743,6 +1221,7 @@ this.TaskPlanner = class extends ExtensionAPI {
         if (!item || item.icalString !== expected.revision || item.getProperty(OWNER) !== expected.owner) {
           throw Error("计划事件发生并发修改");
         }
+        if (seconds(item.startDate) <= Math.floor(Date.now() / 1000)) throw Error("计划事件已开始，保留原事件");
         await calendar.deleteItem(item);
         if (await calendar.getItem(ref.id)) throw Error("删除后仍能读到计划事件");
       },

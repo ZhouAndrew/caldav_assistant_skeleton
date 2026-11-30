@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dailyLogEndpoint, uploadArchive, processOutbox } from "../application/wordpress.mjs";
+import { dailyLogEndpoint, uploadArchive, processOutbox, testWordPress } from "../application/wordpress.mjs";
 
 const config = { enabled: true, site: "https://wordpress.test/blog/", user: "client", password: "test password" };
 const archive = { day: "2026-11-29", archiveId: "event-55", logText: "复习 Anki" };
@@ -23,6 +23,19 @@ test("sends the ZIP endpoint, Basic auth and a stable Idempotency-Key", async ()
   assert.equal(requests[0][0], "https://wordpress.test/blog/wp-json/launcheronos/v1/daily-log/today");
   assert.equal(result.status, "sent");
   assert.throws(() => dailyLogEndpoint("http://wordpress.test"), /HTTPS/);
+});
+
+test("probes credentials with GET and distinguishes authentication from a missing diary", async () => {
+  const probe = (body, status) => testWordPress(config, async (url, options) => {
+    assert.equal(url, dailyLogEndpoint(config.site));
+    assert.equal(options.method, "GET");
+    assert.equal(options.redirect, "error");
+    return asJSON(body, status);
+  });
+  assert.match(await probe({ date: archive.day, post_id: 17 }), /验证通过/);
+  assert.match(await probe({ code: "launcheronos_diary_unbound" }, 404), /尚未绑定/);
+  await assert.rejects(probe({ code: "incorrect_password" }, 401), /拒绝了用户名或应用密码/);
+  await assert.rejects(probe({ code: "rest_no_route" }, 404), /找不到 WordPress 日记接口/);
 });
 
 test("does not POST to another date or a rebound post", async () => {

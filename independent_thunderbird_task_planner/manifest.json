@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "Thunderbird Task Planner",
   "description": "Schedule native Thunderbird tasks and synchronize the plan with calendar reminders.",
-  "version": "0.1.2",
+  "version": "0.1.13",
   "browser_specific_settings": {"gecko": {
     "id": "independent-task-planner@zhouandrew.addons.thunderbird.net",
     "strict_min_version": "153.1.0",

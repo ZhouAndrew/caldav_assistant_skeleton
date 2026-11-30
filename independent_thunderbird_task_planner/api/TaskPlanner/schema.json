@@ -67,6 +67,33 @@
         ]
       },
       {
+        "name": "eventLinkCalendars",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "ids", "type": "array", "items": { "type": "string" } }
+        ]
+      },
+      {
+        "name": "refreshEventCalendars",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "calendarIds", "type": "any" },
+          { "name": "target", "type": "string" },
+          { "name": "sourceIds", "type": "array", "items": { "type": "string" } }
+        ]
+      },
+      {
+        "name": "refreshTaskSources",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "tasks", "type": "array",
+            "items": { "type": "object", "additionalProperties": { "type": "any" } } }
+        ]
+      },
+      {
         "name": "getTask",
         "type": "function",
         "async": true,
@@ -103,6 +130,24 @@
         ]
       },
       {
+        "name": "rowMenu",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "item", "type": "object", "additionalProperties": { "type": "any" } },
+          { "name": "options", "type": "object", "additionalProperties": { "type": "any" } }
+        ]
+      },
+      {
+        "name": "rowMenuCommand",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "item", "type": "object", "additionalProperties": { "type": "any" } },
+          { "name": "command", "type": "string" }
+        ]
+      },
+      {
         "name": "openItem",
         "type": "function",
         "async": true,
@@ -115,6 +160,24 @@
             }
           }
         ]
+      },
+      {
+        "name": "getWordPressLogin",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "setWordPressLogin",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "credential", "type": "any" }]
+      },
+      {
+        "name": "addWordPressCertificateException",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "origin", "type": "string" }]
       },
       {
         "name": "setManaged",
@@ -165,6 +228,21 @@
             "type": "any"
           }
         ]
+      },
+      {
+        "name": "clearEventAlarms",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "identity", "type": "object", "additionalProperties": { "type": "any" } },
+          { "name": "revision", "type": "string" }
+        ]
+      },
+      {
+        "name": "calendarOffline",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "calendarId", "type": "string" }]
       },
       {
         "name": "deleteEvent",

@@ -16,6 +16,7 @@
   </nav>
   <p id="status" role="status" aria-live="polite"></p>
   <section id="plan">
+    <p id="planError" role="status" class="error" hidden></p>
     <form id="filter">
       <label>筛选 <select id="mode">
         <option value="all">全部</option><option value="open">未完成</option>
@@ -42,6 +43,26 @@
       <label id="orderLabel">排序号 <input id="orderValue" type="number" min="1" step="1"></label>
       <button type="submit">保存</button><button type="button" id="closeOrder">放弃编辑</button>
     </form>
+    <section id="dayPreview" aria-labelledby="dayPreviewTitle">
+      <div class="toolbar preview-toolbar">
+        <h2 id="dayPreviewTitle">日历预览</h2>
+        <time id="previewDate"></time>
+        <label><input type="checkbox" id="allPreviewEvents"> 显示其他日历事件</label>
+        <button type="button" id="refreshEvents">刷新事件</button>
+        <span id="eventRefreshStatus" role="status" aria-live="polite"></span>
+      </div>
+      <div id="previewAllDay" class="preview-all-day" hidden>
+        <span>全天</span><div id="previewAllDayEvents"></div>
+      </div>
+      <p id="previewLinkNotice" role="status" hidden></p>
+      <p id="previewEmpty" hidden>当前任务今天没有生成或关联的事件。</p>
+      <div id="previewScroll" class="preview-scroll" tabindex="0" aria-label="今日小时网格">
+        <div id="previewGrid" class="preview-grid">
+          <div id="previewHours" aria-hidden="true"></div>
+          <div id="previewEvents" class="preview-events"></div>
+        </div>
+      </div>
+    </section>
     <div class="table">
       <table><caption>任务</caption><thead><tr>
         <th scope="col" id="orderHeader" aria-sort="ascending"><button type="button" id="sort">排序号 ↑</button></th>
@@ -49,7 +70,9 @@
       </tr></thead><tbody id="tasks"></tbody></table>
     </div>
     <div class="table">
-      <table><caption id="agendaTitle">今日时间表</caption><thead><tr>
+      <table><caption><span class="toolbar">
+        <span id="agendaTitle">今日时间表</span>
+      </span></caption><thead><tr>
         <th scope="col">时间</th><th scope="col">类型</th><th scope="col">标题</th><th scope="col">日历</th>
       </tr></thead><tbody id="agenda"></tbody></table>
     </div>
@@ -65,17 +88,18 @@
       <fieldset class="grid">
         <legend>排程</legend>
         <label>剩余时间不足时 <select name="policy"><option value="defer">整项顺延</option><option value="split">允许拆分</option><option value="fill">让较短任务补空档</option></select></label>
-        <label>最短分段（分钟） <input name="minimum" type="number" min="1" max="1440" required></label>
+        <label>最短分段（分钟） <input name="minimum" type="number" min="0.016" max="1440" step="any" required></label>
         <label><input name="shortTail" type="checkbox"> 允许不足最短分段的最后一段</label>
-        <label>未填耗时的默认分钟数 <input name="fallback" type="number" min="1" max="1440" placeholder="留空则不排入"></label>
+        <label>未填耗时的默认分钟数 <input name="fallback" type="number" min="0.016" max="1440" step="any" placeholder="留空则不排入"></label>
         <label><input name="avoidBusy" type="checkbox"> 避开日历忙碌时段</label>
         <label><input name="startNext" type="checkbox"> 从下一个可用时间段开始重排</label>
       </fieldset>
       <fieldset class="grid">
         <legend>日历与提醒</legend>
-        <label><input name="enabled" type="checkbox"> 创建计划日历事件并提醒</label>
+        <label><input name="enabled" type="checkbox" checked> 创建计划日历事件并提醒</label>
         <label>目标日历 <select name="target"></select></label>
-        <label>提前（分钟） <input name="lead" type="number" min="0" max="1440" required></label>
+        <label>提醒时间（提前分钟数） <input name="leads" type="text" required placeholder="例如 10，5，0" aria-describedby="reminder-help"></label>
+        <p id="reminder-help">用逗号分隔多个时间，0 表示事件开始时提醒。</p>
         <label>拆分任务提醒 <select name="reminders"><option value="every">每一段</option><option value="first">仅第一段</option></select></label>
       </fieldset>
       <fieldset class="grid">
@@ -87,14 +111,20 @@
         <label>源任务删除 <select name="deletedSource"><option value="show">保留任务标题并标注</option><option value="hide">仅显示归档事件</option></select></label>
       </fieldset>
       <button type="submit">保存计划设置</button>
+      <p id="planSettingsStatus" role="status" aria-live="polite"></p>
+      <p id="planSyncStatus" role="status" aria-live="polite"></p>
     </form>
     <form id="wordpressForm" class="grid">
       <h2>WordPress 归档</h2>
       <label><input name="enabled" type="checkbox"> 上传归档事件到当天绑定的日记</label>
-      <label>网站地址 <input name="site" type="url" placeholder="https://example.com/"></label>
+      <div class="toolbar">
+        <label>网站地址 <input name="site" type="url" placeholder="https://example.com/"></label>
+        <button type="button" id="wordpressCertificate">添加证书例外…</button>
+      </div>
       <label>用户名 <input name="user" autocomplete="username"></label>
-      <label>应用密码 <input name="password" type="password" autocomplete="new-password"></label>
+      <label>应用密码 <input name="password" type="password" autocomplete="new-password" aria-describedby="wordpressStatus"></label>
       <label><input name="clearPassword" type="checkbox"> 清除已保存的密码</label>
+      <p id="wordpressStatus" role="status" aria-live="polite"></p>
       <div><button type="submit">保存 WordPress 设置</button> <button type="button" id="retryWordPress">重试待上传记录</button></div>
     </form>
   </section>
