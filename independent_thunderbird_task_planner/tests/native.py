@@ -594,6 +594,8 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
         import re
         unfolded = re.sub(r"\r?\n[ \t]", "", task_ics)
         assert "X-ZHOUANDREW-PLANNER=TRUE" in unfolded
+        assert unfolded.count("X-ZHOUANDREW-PLANNER-CALENDAR=planner-test") == 2
+        report["checks"]["savedLinksCarrySelectedCalendar"] = True
         raw_relationships = unfolded.splitlines()
         migrated = [
             "RELATED-TO;RELTYPE=SIBLING:meeting-one"
@@ -768,7 +770,9 @@ with tempfile.TemporaryDirectory(prefix="task-planner-native-") as work:
             wait(lambda: planner_dom("""const rows=[...d.querySelectorAll("#tasks tr[data-key]")];
               return rows.length===1 && rows[0].textContent.includes("Alpha");""") is True)
             wait(lambda: planner_dom("""const text=d.getElementById("previewEvents").textContent;
-              return text.includes("Alpha") && !text.includes("Beta") && !text.includes("Fixture meeting 2");""") is True)
+              return text.includes("Alpha") && !text.includes("Beta") && !text.includes("Fixture meeting 2") &&
+                d.querySelectorAll("#previewEvents .preview-event").length===1 &&
+                !d.querySelector("#previewEvents .preview-unwritten");""") is True)
             report["checks"]["dayPreviewFollowsBrowsingFilterWithoutRewritingEvents"] = True
             assert event_data() == original
             assert planner_dom('return !d.getElementById("applyPlanFilter").hidden;') is True

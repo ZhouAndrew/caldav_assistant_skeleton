@@ -16,6 +16,7 @@ const { CalDavMultigetSyncHandler } = ChromeUtils.importESModule(
 );
 const ESTIMATE = "X-ZHOUANDREW-PLANNER-ESTIMATE-SECONDS";
 const ORDER = "X-ZHOUANDREW-PLANNER-ORDER";
+const EVENT_CALENDAR = "X-ZHOUANDREW-PLANNER-CALENDAR";
 const EVENT_RELATION = "X-ZHOUANDREW-PLANNER";
 const OWNER = "X-ZHOUANDREW-PLANNER-BINDING";
 const NOTE = "【计划事件 · 只读】由任务计划插件管理。请保留此标记。如需调整时间，请在插件中修改计划。";
@@ -141,14 +142,40 @@ function taggedEventRelation(relation) {
   return String(relation.getParameter(EVENT_RELATION)).toUpperCase() === "TRUE";
 }
 
+const eventLinkKey = (id, calendarId = "") => JSON.stringify([calendarId, id]);
+
+function eventLink(relation) {
+  return { id: relation.relId, calendarId: relation.getParameter(EVENT_CALENDAR) || "" };
+}
+
+function relationKey(relation) {
+  const { id, calendarId } = eventLink(relation);
+  return eventLinkKey(id, calendarId);
+}
+
+async function findLinkedEvents(id, sources) {
+  const matches = await Promise.allSettled(sources.map(calendar => calendar.getItem(id)));
+  return {
+    events: matches.flatMap(match => match.status === "fulfilled" && match.value?.isEvent() ? [match.value] : []),
+    complete: matches.every(match => match.status === "fulfilled"),
+  };
+}
+
+async function eventLinkCalendars(ids) {
+  const sources = calendars().filter(calendar => calendar.getProperty("capabilities.events.supported") !== false);
+  return Promise.all(ids.map(async id => {
+    const matches = await findLinkedEvents(id, sources);
+    return [id, matches.complete ? matches.events.map(event => event.calendar.id) : []];
+  }));
+}
+
 function taskView(item) {
   const ref = identity(item);
   return { ...ref, key: key(ref), title: item.title || "(无标题)", status: item.status || "",
     completed: item.isCompleted, completedAt: seconds(item.completedDate), created: seconds(item.creationDate), due: seconds(item.dueDate),
     start: seconds(item.entryDate), percent: item.percentComplete,
-    eventIds: item.getRelations().filter(relation =>
-      taggedEventRelation(relation) || String(relation.relType).toUpperCase() === "SIBLING")
-      .map(relation => relation.relId).filter(Boolean),
+    eventLinks: item.getRelations().filter(relation => relation.relId &&
+      (taggedEventRelation(relation) || String(relation.relType).toUpperCase() === "SIBLING")).map(eventLink),
     estimate: intProperty(item, ESTIMATE), order: intProperty(item, ORDER),
     calendarName: item.calendar.name, readOnly: !cal.acl.isCalendarWritable(item.calendar) ||
       !cal.acl.userCanModifyItem(item) };
@@ -509,7 +536,7 @@ function installEditor(win, owner) {
   for (const relation of item.getRelations()) {
     const id = relation.relId;
     if (taggedEventRelation(relation)) {
-      links.set(id, { id, title: id });
+      links.set(relationKey(relation), { ...eventLink(relation), title: id });
     } else if (String(relation.relType).toUpperCase() === "SIBLING") {
       const candidates = pendingEventRelations.get(id) || [];
       candidates.push(relation.icalString);
@@ -539,20 +566,19 @@ function installEditor(win, owner) {
   const results = field(doc, "div");
   const apply = field(doc, "button", "添加所选事件");
   const checked = new Map();
-  const resolved = new Map();
   let serial = 0;
   const writable = win.mode !== "view" && cal.acl.isCalendarWritable(item.calendar) &&
     (!item.id || cal.acl.userCanModifyItem(item));
   let linksDirty = false;
   const initialEstimate = [minutes.value, secondsInput.value].join(":");
   function renderLinks() {
-    list.replaceChildren(...[...links.values()].map(event => {
-      const entry = field(doc, "li", resolved.get(event.id) || event.title);
+    list.replaceChildren(...[...links].map(([linkKey, event]) => {
+      const entry = field(doc, "li", event.title);
       if (writable) {
         const remove = field(doc, "button", "移除关联");
         remove.addEventListener("click", () => {
-          links.delete(event.id);
-          unlinked.add(event.id);
+          links.delete(linkKey);
+          unlinked.add(linkKey);
           linksDirty = true;
           win.updateParentSaveControls?.();
           renderLinks();
@@ -576,18 +602,22 @@ function installEditor(win, owner) {
       const seen = new Set();
       const rows = [];
       for (const event of found.sort((a, b) => a.start - b.start)) {
-        if (seen.has(event.id) || owner.isManaged(event) || !event.title.toLocaleLowerCase().includes(query)) continue;
-        seen.add(event.id);
+        const linkKey = eventLinkKey(event.id, event.calendarId);
+        if (seen.has(linkKey) || owner.isManaged(event) || !event.title.toLocaleLowerCase().includes(query)) continue;
+        seen.add(linkKey);
         const check = field(doc, "input");
         check.type = "checkbox";
-        check.disabled = links.has(event.id);
-        check.checked = check.disabled || checked.has(event.id);
+        const legacy = links.get(eventLinkKey(event.id));
+        check.disabled = links.has(linkKey) || (legacy?.resolvedCalendarId === event.calendarId);
+        check.checked = check.disabled || checked.has(linkKey);
         check.onchange = () => {
-          if (check.checked) checked.set(event.id, event);
-          else checked.delete(event.id);
+          if (check.checked) checked.set(linkKey, event);
+          else checked.delete(linkKey);
           apply.textContent = checked.size ? "添加 " + checked.size + " 项" : "添加所选事件";
         };
-        const fmt = value => new Date(value * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+        const fmt = value => new Date(value * 1000).toLocaleString(undefined, {
+          timeZone: cal.dtz.defaultTimezone.tzid, dateStyle: "short", timeStyle: "short",
+        });
         const timing = event.allDay ? "全天 · " + dateInput(event.start) : fmt(event.start) + " – " + fmt(event.end);
         const row = field(doc, "div");
         row.append(label(event.title + " · " + timing + " · " + event.calendarName +
@@ -606,9 +636,11 @@ function installEditor(win, owner) {
     if (!picker.hidden) refreshEvents();
   };
   apply.onclick = () => {
-    for (const [uid, event] of checked) {
-      links.set(uid, event);
-      unlinked.delete(uid);
+    for (const [linkKey, event] of checked) {
+      const legacyKey = eventLinkKey(event.id);
+      if (links.delete(legacyKey)) unlinked.add(legacyKey);
+      links.set(linkKey, event);
+      unlinked.delete(linkKey);
     }
     if (checked.size) linksDirty = true;
     checked.clear();
@@ -622,16 +654,26 @@ function installEditor(win, owner) {
   doc.getElementById("event-grid-tabs").insertBefore(tab, doc.getElementById("event-grid-tab-attendees"));
   doc.getElementById("event-grid-tabpanels").insertBefore(panel, doc.getElementById("event-grid-tabpanel-attendees"));
   renderLinks();
-  for (const id of new Set([...links.keys(), ...pendingEventRelations.keys()])) {
-    Promise.allSettled(calendars().map(calendar => calendar.getItem(id))).then(found => {
-      if (win.closed) return;
-      const matching = found.filter(result => result.status === "fulfilled" && result.value?.isEvent());
-      if (matching.length !== 1) return;
-      const { title } = matching[0].value;
-      for (const relation of pendingEventRelations.get(id) || []) originalEventRelations.add(relation);
-      if (!unlinked.has(id) && !links.has(id)) links.set(id, { id, title });
-      resolved.set(id, title);
+  const available = calendars();
+  const lookups = new Map(links);
+  for (const id of pendingEventRelations.keys()) {
+    const legacyKey = eventLinkKey(id);
+    if (!lookups.has(legacyKey)) lookups.set(legacyKey, { id, calendarId: "" });
+  }
+  for (const [linkKey, link] of lookups) {
+    const sources = link.calendarId ? available.filter(calendar => calendar.id === link.calendarId) : available;
+    findLinkedEvents(link.id, sources).then(({ events: matches, complete }) => {
+      if (win.closed || unlinked.has(linkKey)) return;
+      if (!link.calendarId && matches.length) {
+        for (const relation of pendingEventRelations.get(link.id) || []) originalEventRelations.add(relation);
+      }
+      if (!links.has(linkKey) && !matches.length) return;
+      const resolved = complete && matches.length === 1 ? matches[0] : null;
+      const title = resolved ? resolved.title :
+        link.id + (matches.length > 1 ? " · UID 重复，请重新选择日历" : " · 找不到关联事件");
+      links.set(linkKey, { ...link, title, resolvedCalendarId: resolved?.calendar.id });
       renderLinks();
+      if (!picker.hidden) refreshEvents();
     });
   }
 
@@ -656,20 +698,20 @@ function installEditor(win, owner) {
     if (linksDirty) {
       const existing = edited.getRelations();
       const kept = existing.filter(relation =>
-        !unlinked.has(relation.relId) || !isEventRelation(relation));
+        !unlinked.has(relationKey(relation)) || !isEventRelation(relation));
       if (kept.length !== existing.length) {
         // Thunderbird removes by UID and RELTYPE, which can also match an unrelated record.
         edited.removeAllRelations();
         for (const relation of kept) edited.addRelation(relation);
       }
-      const ids = new Set(kept.filter(isEventRelation)
-        .map(relation => relation.relId));
-      for (const event of links.values()) {
-        if (ids.has(event.id)) continue;
+      const existingKeys = new Set(kept.filter(isEventRelation).map(relationKey));
+      for (const [linkKey, event] of links) {
+        if (existingKeys.has(linkKey)) continue;
         const relation = new CalRelation();
         relation.relId = event.id;
         relation.relType = "SIBLING";
         relation.setParameter(EVENT_RELATION, "TRUE");
+        if (event.calendarId) relation.setParameter(EVENT_CALENDAR, event.calendarId);
         edited.addRelation(relation);
       }
     }
@@ -1112,7 +1154,7 @@ this.TaskPlanner = class extends ExtensionAPI {
         });
         return { day: today, values, timeZone: cal.dtz.defaultTimezone.tzid };
       },
-      tasks, events, refreshEventCalendars, refreshTaskSources,
+      tasks, events, eventLinkCalendars, refreshEventCalendars, refreshTaskSources,
       getTask: async ref => {
         const calendar = calendarById(ref.calendarId);
         if (calendar.getProperty("disabled")) throw Error("源任务日历暂不可用");

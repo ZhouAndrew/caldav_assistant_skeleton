@@ -107,7 +107,7 @@ async function readInputs(day, filter, settings) {
     api.clock(day, time),
     api.tasks({ ...baseFilter, day }),
     api.tasks({ ...filter, day }),
-    api.events({ from: day, to: day, calendarIds: filter.calendarIds }),
+    api.events({ from: day, to: day, calendarIds: null }),
   ]);
   const universe = [...new Map([...all, ...selected].map(task => [task.key, task])).values()];
   let added = false;
@@ -209,14 +209,21 @@ async function model() {
     api.calendars(),
     api.clock(day, ["00:00", "24:00"]),
   ]);
-  const calendarEvents = state.filter.calendarIds == null ? inputs.calendarEvents :
-    await api.events({ from: day, to: day, calendarIds: null });
-  const planned = scheduleFor(inputs, state.settings, lockedSegments(state, day, now()), now());
+  const currentTime = now();
+  const calendarEvents = inputs.calendarEvents;
+  const todayIds = new Set(calendarEvents.map(event => event.id));
+  const legacyIds = new Set(inputs.rows.flatMap(task => task.eventLinks)
+    .filter(link => !link.calendarId && todayIds.has(link.id)).map(link => link.id));
+  const linkCalendars = legacyIds.size ? await api.eventLinkCalendars([...legacyIds]) : [];
+
   const events = Object.values(state.bindings).filter(value => value.day === day && value.last)
     .map(value => ({ ...value.last, archived: Boolean(state.history[value.uid]), taskKey: value.taskKey, taskRef: value.taskRef,
       notice: value.notice, error: value.error, ordinal: value.ordinal }));
-  return { day, dayClock, now: now(), calendarEvents, settings: state.settings, filter: state.filter, calendars,
-    planFilter: state.plan?.filter || null, tasks: inputs.rows, planned, existing: inputs.events, events,
+  const booked = events.filter(event => !event.archived && event.status === "CONFIRMED" && event.start > currentTime);
+  const planned = scheduleFor(inputs, state.settings, [...lockedSegments(state, day, currentTime), ...booked], currentTime);
+  const existing = inputs.events.filter(event => state.filter.calendarIds == null || state.filter.calendarIds.includes(event.calendarId));
+  return { day, dayClock, now: currentTime, calendarEvents, linkCalendars, settings: state.settings, filter: state.filter, calendars,
+    planFilter: state.plan?.filter || null, tasks: inputs.rows, planned, existing, events,
     history: Object.values(state.history).sort((a, b) => b.end - a.end).map(archive => {
       const task = inputs.universe.some(item => item.key === archive.taskKey);
       return { ...archive, sourceMissing: archive.sourceMissing || (!task && !archive.taskRef.recurrence),

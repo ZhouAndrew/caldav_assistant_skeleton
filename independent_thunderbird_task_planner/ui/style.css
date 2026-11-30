@@ -38,7 +38,7 @@ tbody tr[tabindex] { cursor: default; }
 .preview-toolbar { padding: .5rem .65rem; }
 .preview-toolbar h2 { margin: 0; font-size: 1rem; }
 .preview-toolbar time { font-size: .85rem; }
-#previewEmpty { margin: 0; padding: .45rem .65rem; border-top: 1px solid var(--preview-border); }
+#previewEmpty, #previewLinkNotice { margin: 0; padding: .45rem .65rem; border-top: 1px solid var(--preview-border); }
 .preview-scroll {
   overflow: auto;
   height: clamp(13rem, 32vh, 22rem);

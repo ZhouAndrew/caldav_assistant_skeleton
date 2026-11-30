@@ -67,6 +67,14 @@
         ]
       },
       {
+        "name": "eventLinkCalendars",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "ids", "type": "array", "items": { "type": "string" } }
+        ]
+      },
+      {
         "name": "refreshEventCalendars",
         "type": "function",
         "async": true,

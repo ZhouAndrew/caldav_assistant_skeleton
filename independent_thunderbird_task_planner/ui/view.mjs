@@ -85,8 +85,9 @@ function format(seconds) {
   return seconds === null ? "—" :
     [Math.floor(seconds / 60) + " 分", seconds % 60 ? seconds % 60 + " 秒" : ""].filter(Boolean).join(" ");
 }
-const t = seconds => new Date(seconds * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit",
-  ...(seconds % 60 ? { second: "2-digit" } : {}) });
+const t = seconds => calendarTimeFormat({
+  hour: "2-digit", minute: "2-digit", ...(seconds % 60 ? { second: "2-digit" } : {}),
+}).format(seconds * 1000);
 const timeRange = row => row.allDay ? "全天" : t(row.start) + " – " + t(row.end);
 const taskRows = () => descending ? [...data.tasks].reverse() : data.tasks;
 const taskSelected = () => data?.tasks.find(task => task.key === selected);
@@ -180,7 +181,7 @@ function renderAgenda() {
     if (linked) return { ...segment, ...linked, type: "计划事件 · 已排程", open: linked };
     return { ...segment, type: "计划任务 · 预览", open: task, preview: true };
   });
-  const stored = data.events.filter(event => !event.archived && !planned.some(row => row.taskKey === event.taskKey &&
+  const stored = data.events.filter(event => !event.archived && event.status !== "CANCELLED" && !planned.some(row => row.taskKey === event.taskKey &&
     row.ordinal === event.ordinal && row.start === event.start && row.end === event.end))
     .map(event => ({ ...event, type: "计划事件 · 已排程", open: event }));
   const rows = [...native, ...planned, ...stored].sort((a, b) =>
@@ -222,20 +223,19 @@ const minimumMinutes = 17;
 let previewDay;
 let selectedPreview = "";
 
-function previewFormatters(timeZone) {
-  const options = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+function calendarTimeFormat(options, locale) {
   try {
-    return [new Intl.DateTimeFormat(undefined, { ...options, timeZone }),
-      new Intl.DateTimeFormat("en", { ...options, second: "2-digit", timeZone })];
+    return new Intl.DateTimeFormat(locale, { ...options, timeZone: data.dayClock.timeZone });
   } catch {
-    return [new Intl.DateTimeFormat(undefined, options),
-      new Intl.DateTimeFormat("en", { ...options, second: "2-digit" })];
+    return new Intl.DateTimeFormat(locale, options);
   }
 }
 
 function renderDayPreview() {
   const [start, end] = data.dayClock.values;
-  const [time, wall] = previewFormatters(data.dayClock.timeZone);
+  const options = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+  const time = calendarTimeFormat(options);
+  const wall = calendarTimeFormat({ ...options, second: "2-digit" }, "en");
   const minutes = stamp => {
     if (stamp <= start) return 0;
     if (stamp >= end) return 1440;
@@ -244,14 +244,22 @@ function renderDayPreview() {
     return value("hour") * 60 + value("minute") + value("second") / 60;
   };
   const showOther = $("allPreviewEvents").checked;
-  const rows = previewEntries(data, showOther).filter(event => event.start < end && (event.end > start || event.start === start));
+  const preview = previewEntries(data, showOther);
+  const rows = preview.rows.filter(event => event.start < end && (event.end > start || event.start === start));
+  const notice = $("previewLinkNotice");
+  notice.hidden = !preview.ambiguous.length;
+  notice.textContent = preview.ambiguous.length ?
+    "关联事件有同名 UID，无法确认原日历。请打开以下任务，移除旧关联后重新选择事件：" +
+      preview.ambiguous.map(task => task.title).join("、") : "";
   const allDay = rows.filter(event => event.allDay);
   const timed = rows.filter(event => !event.allDay).map(event => {
-    const top = Math.min(minutes(event.start), 1440 - minimumMinutes);
+    const top = minutes(event.start);
     return { event, top, bottom: Math.max(minutes(event.end), top + minimumMinutes) };
   }).sort((a, b) => a.top - b.top || b.bottom - a.bottom);
   const list = $("previewEvents");
   const allDayList = $("previewAllDayEvents");
+  const overflow = timed.reduce((minutes, row) => Math.max(minutes, row.bottom - 1440), 0);
+  $("previewHours").style.paddingBottom = overflow / 60 * hourHeight + "px";
   const focused = document.activeElement?.dataset.previewKey;
   const date = $("previewDate");
   date.dateTime = data.day;
@@ -350,7 +358,7 @@ function renderHistory() {
     const title = entry.title + (entry.sourceMissing && data.settings.deletedSource === "show" ? " · 源任务已删除" : "");
     const completion = entry.completedAt === undefined ? "" :
       " · " + (entry.completionOrigin === "task" ? "实际完成 " : "检测到完成 ") +
-      new Date(entry.completedAt * 1000).toLocaleString();
+      calendarTimeFormat({ dateStyle: "short", timeStyle: "medium" }).format(entry.completedAt * 1000);
     const row = appendRow(body, [entry.day, timeRange(entry), title, entry.reason + completion,
       (states[entry.upload] || entry.upload) + (entry.uploadError ? " · " + entry.uploadError : "")]);
     if (targetEvent() === JSON.stringify([entry.calendarId, entry.id, ""])) {

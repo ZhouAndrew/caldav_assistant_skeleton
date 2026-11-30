@@ -2,25 +2,29 @@ export function previewEntries(model, showOtherEvents) {
   const { tasks, events, planned, calendarEvents, calendars, settings } = model;
   const tasksByKey = new Map(tasks.map(task => [task.key, task]));
   const links = new Map();
+  const legacy = new Map(model.linkCalendars);
+  const ambiguous = [];
   for (const task of tasks) {
-    for (const id of task.eventIds || []) {
-      if (!links.has(id)) links.set(id, []);
-      links.get(id).push(task);
+    let needsRepair = false;
+    for (const link of task.eventLinks) {
+      const candidates = legacy.get(link.id) || [];
+      const calendarId = link.calendarId || (candidates.length === 1 ? candidates[0] : "");
+      if (!link.calendarId && candidates.length > 1) needsRepair = true;
+      if (!calendarId) continue;
+      const key = JSON.stringify([calendarId, link.id]);
+      if (!links.has(key)) links.set(key, new Set());
+      links.get(key).add(task);
     }
-  }
-  const calendarsByUid = new Map();
-  for (const event of calendarEvents) {
-    if (!calendarsByUid.has(event.id)) calendarsByUid.set(event.id, new Set());
-    calendarsByUid.get(event.id).add(event.calendarId);
+    if (needsRepair) ambiguous.push(task);
   }
   const stored = new Map(events.map(event => [event.key, event]));
   const target = calendars.find(calendar => calendar.id === settings.target);
   const rows = [];
   for (const event of calendarEvents) {
     if (stored.has(event.key) || event.status === "CANCELLED") continue;
-    const linked = calendarsByUid.get(event.id).size === 1 ? links.get(event.id) : undefined;
-    if (showOtherEvents || linked?.length) {
-      rows.push({ ...event, source: linked?.length === 1 ? linked[0] : undefined, open: event });
+    const linked = links.get(JSON.stringify([event.calendarId, event.id]));
+    if (showOtherEvents || linked?.size) {
+      rows.push({ ...event, source: linked?.size === 1 ? [...linked][0] : undefined, open: event });
     }
   }
   for (const event of events) {
@@ -36,7 +40,8 @@ export function previewEntries(model, showOtherEvents) {
     rows.push({ ...segment, key: JSON.stringify([segment.taskKey, segment.ordinal]), preview: true,
       calendarName: target?.name, color: target?.color, open: source });
   }
-  return rows.sort((a, b) => a.start - b.start || b.end - a.end || a.key.localeCompare(b.key));
+  rows.sort((a, b) => a.start - b.start || b.end - a.end || a.key.localeCompare(b.key));
+  return { rows, ambiguous };
 }
 
 // Assign overlapping events to the first free column in their overlap group.
