@@ -10,13 +10,33 @@
 <main>
   <h1>任务计划</h1>
   <nav aria-label="页面">
-    <button type="button" data-page="plan" aria-current="page">今日计划</button>
+    <button type="button" data-page="plan" aria-current="page">任务计划</button>
     <button type="button" data-page="settings">设置</button>
     <button type="button" data-page="history">历史</button>
+    <button type="button" id="showAttention" hidden>待处理</button>
   </nav>
+  <div id="unsavedSettings" class="toolbar" hidden>
+    <strong role="status">计划设置有未保存的修改</strong>
+    <button type="button" id="returnToSettings">返回设置保存</button>
+  </div>
   <p id="status" role="status" aria-live="polite"></p>
-  <section id="plan">
+  <div id="modelNotice" class="toolbar"><span id="modelStatus" role="status" aria-live="polite"></span><button type="button" id="retryModel" hidden>重试读取</button><button type="button" id="retryModelCalendars" hidden>刷新日历后重试</button></div>
+  <section id="plan" inert>
     <p id="planError" role="status" class="error" hidden></p>
+    <section id="executionPanel" aria-labelledby="executionTitle" hidden>
+      <h2 id="executionTitle" tabindex="-1">实际执行</h2>
+      <div id="currentWorkPanel"></div>
+      <div id="startRequests"></div>
+    </section>
+    <section id="slotDecisions" aria-labelledby="slotDecisionsTitle" hidden>
+      <h2 id="slotDecisionsTitle" tabindex="-1">待确认与续排</h2>
+      <div id="slotDecisionRows"></div>
+    </section>
+    <div id="planGuidance" class="toolbar" hidden>
+      <span id="planGuidanceText" role="status"></span>
+      <button type="button" id="openPlanSettings">打开计划设置</button>
+    </div>
+    <div id="orderNotice" role="status" hidden><progress id="orderProgress"></progress> <span id="orderText"></span><button id="retryOrderRead" hidden>重新读取列表</button></div>
     <form id="filter">
       <label>筛选 <select id="mode">
         <option value="all">全部</option><option value="open">未完成</option>
@@ -29,13 +49,16 @@
       <label>搜索 <input id="search" type="search" autocomplete="off"></label>
       <details><summary>日历</summary><div id="filterCalendars"></div></details>
       <button type="button" id="native">从 Thunderbird 同步</button>
-      <button type="button" id="applyPlanFilter" hidden>将当前筛选用于今日提醒</button>
     </form>
     <div class="toolbar">
       <button type="button" id="up" disabled>上移</button>
       <button type="button" id="down" disabled>下移</button>
       <button type="button" id="openTask" disabled>打开任务</button>
       <button type="button" id="orderEdit" disabled>编辑排序号</button>
+      <button type="button" id="shelveTask" disabled>搁置</button>
+      <label>搁置 <select id="shelfFilter"><option value="all">全部显示</option><option value="hide">隐藏搁置</option><option value="only">仅搁置</option></select></label>
+      <label><input type="checkbox" id="hideDone"> 隐藏已完成任务</label>
+      <button type="button" id="copyPlan">复制当前页面为 Markdown</button>
       <button type="button" id="retryPlan" hidden>重试日历更新</button>
       <button type="button" id="restorePlan" hidden>恢复计划值</button>
     </div>
@@ -47,8 +70,14 @@
       <div class="toolbar preview-toolbar">
         <h2 id="dayPreviewTitle">日历预览</h2>
         <time id="previewDate"></time>
+        <label>时间轴 <select id="hourZoom" title="每小时显示高度">
+          <option value="0">自动</option><option value="48">48 px/小时</option><option value="72">72 px/小时</option><option value="96">96 px/小时</option><option value="120">120 px/小时</option><option value="144">144 px/小时</option><option value="180">180 px/小时</option><option value="240">240 px/小时</option><option value="360">360 px/小时</option><option value="480">480 px/小时</option></select></label>
+        <label>预览日期 <input type="date" id="previewDateInput"></label>
         <label><input type="checkbox" id="allPreviewEvents"> 显示其他日历事件</label>
+        <button type="button" id="generatePlan">预览待确认的计划</button>
         <button type="button" id="refreshEvents">刷新事件</button>
+        <button type="button" id="expandPreview" aria-controls="previewScroll" aria-expanded="false">放大预览</button>
+        <button type="button" id="releasePlanEvent" hidden>解除所选事件保护</button>
         <span id="eventRefreshStatus" role="status" aria-live="polite"></span>
       </div>
       <div id="previewAllDay" class="preview-all-day" hidden>
@@ -56,34 +85,71 @@
       </div>
       <p id="previewLinkNotice" role="status" hidden></p>
       <p id="previewEmpty" hidden>当前任务今天没有生成或关联的事件。</p>
-      <div id="previewScroll" class="preview-scroll" tabindex="0" aria-label="今日小时网格">
+      <div id="previewScroll" class="preview-scroll" tabindex="0" aria-label="日历小时网格">
         <div id="previewGrid" class="preview-grid">
           <div id="previewHours" aria-hidden="true"></div>
           <div id="previewEvents" class="preview-events"></div>
         </div>
       </div>
+      <div id="previewResize" class="preview-resize" tabindex="0" role="separator"
+        aria-label="调整日历预览高度" aria-controls="previewScroll" aria-orientation="horizontal"
+        title="上下拖动，或按方向键调整高度"></div>
     </section>
     <div class="table">
       <table><caption>任务</caption><thead><tr>
         <th scope="col" id="orderHeader" aria-sort="ascending"><button type="button" id="sort">排序号 ↑</button></th>
-        <th scope="col">标题</th><th scope="col">状态</th><th scope="col">预计耗时</th><th scope="col">日历</th>
+        <th scope="col">标题</th><th scope="col">状态</th><th scope="col">耗时</th><th scope="col">日历</th>
       </tr></thead><tbody id="tasks"></tbody></table>
     </div>
     <div class="table">
       <table><caption><span class="toolbar">
-        <span id="agendaTitle">今日时间表</span>
+        <span id="agendaTitle">计划时间表</span>
       </span></caption><thead><tr>
         <th scope="col">时间</th><th scope="col">类型</th><th scope="col">标题</th><th scope="col">日历</th>
       </tr></thead><tbody id="agenda"></tbody></table>
     </div>
+    <p id="shelvedSummary" role="status" hidden></p>
     <ul id="unscheduled"></ul>
+    <dialog id="planReview" aria-labelledby="planReviewTitle">
+      <h2 id="planReviewTitle">确认日历变更</h2>
+      <p id="planReviewSummary"></p>
+      <p id="planReviewShelved" hidden></p>
+      <ul id="planReviewUnscheduled"></ul>
+      <div class="table">
+        <table><thead><tr><th scope="col">变更</th><th scope="col">原事件</th><th scope="col">确认后</th></tr></thead>
+          <tbody id="planReviewRows"></tbody></table>
+      </div>
+      <p id="planReviewStatus" role="status"></p>
+      <div class="toolbar">
+        <button type="button" id="closePlanReview" autofocus>返回</button>
+        <button type="button" id="refreshPlanReview" hidden>重新预览</button>
+        <button type="button" id="confirmPlan">确认开始、结束时间并写入日历</button>
+      </div>
+    </dialog>
   </section>
-  <section id="settings" hidden>
+  <section inert id="settings" hidden>
+    <p><label><input type="checkbox" id="hideDoneSettings"> 任务列表隐藏已完成任务</label>（立即保存，仅影响列表）</p>
+    <fieldset>
+      <legend>搁置任务</legend>
+      <label>任务列表 <select id="shelfFilterSettings"><option value="all">全部显示</option><option value="hide">隐藏搁置</option><option value="only">仅搁置</option></select></label>
+      <p>搁置状态保存在本机，不覆盖原生任务状态。生命周期变化自动解除搁置。</p>
+      <div id="shelvedSettingsList"></div>
+    </fieldset>
     <form id="settingsForm">
+      <div class="toolbar settings-actions" id="planSettingsActions">
+        <button type="submit" id="savePlanSettings">保存计划设置</button>
+        <strong id="planSettingsDirty" role="status"></strong>
+        <span id="planSettingsStatus" role="status" aria-live="polite"></span>
+      </div>
+      <p id="planSyncStatus" role="status" aria-live="polite"></p>
       <fieldset>
         <legend>可用时段</legend>
-        <div id="windows"></div>
-        <button type="button" id="addWindow">添加时间段</button>
+        <label>可用时段日历 <select name="availabilityCalendar" aria-describedby="availabilityHelp"></select></label>
+        <p id="availabilityHelp">这个日历里每条未结束的事件都是一个可用时段。全天事件开放整天。</p>
+        <div id="manualWindows">
+          <div id="windows"></div>
+          <button type="button" id="addWindow">添加时间段</button>
+        </div>
       </fieldset>
       <fieldset class="grid">
         <legend>排程</legend>
@@ -92,11 +158,17 @@
         <label><input name="shortTail" type="checkbox"> 允许不足最短分段的最后一段</label>
         <label>未填耗时的默认分钟数 <input name="fallback" type="number" min="0.016" max="1440" step="any" placeholder="留空则不排入"></label>
         <label><input name="avoidBusy" type="checkbox"> 避开日历忙碌时段</label>
-        <label><input name="startNext" type="checkbox"> 从下一个可用时间段开始重排</label>
+        <label><input name="startNext" type="checkbox"> 跳过已经开始的可用时段</label>
+      </fieldset>
+      <fieldset>
+        <legend>忙碌回避白名单</legend>
+        <p>勾选后，该日历的普通事件照常显示，其忙碌时间不从排程中扣除。已排计划和任务关联事件仍保留时段。</p>
+        <div id="busyExemptCalendars"></div>
       </fieldset>
       <fieldset class="grid">
         <legend>日历与提醒</legend>
-        <label><input name="enabled" type="checkbox" checked> 创建计划日历事件并提醒</label>
+        <label><input name="enabled" type="checkbox" checked> 启用计划日历事件与提醒</label>
+        <p>保存设置后，到任务计划页预览并确认要写入的事件。</p>
         <label>目标日历 <select name="target"></select></label>
         <label>提醒时间（提前分钟数） <input name="leads" type="text" required placeholder="例如 10，5，0" aria-describedby="reminder-help"></label>
         <p id="reminder-help">用逗号分隔多个时间，0 表示事件开始时提醒。</p>
@@ -110,13 +182,10 @@
         <label>外部改动 <select name="external"><option value="ask">提示确认</option><option value="restore">恢复已确认的计划</option></select></label>
         <label>源任务删除 <select name="deletedSource"><option value="show">保留任务标题并标注</option><option value="hide">仅显示归档事件</option></select></label>
       </fieldset>
-      <button type="submit">保存计划设置</button>
-      <p id="planSettingsStatus" role="status" aria-live="polite"></p>
-      <p id="planSyncStatus" role="status" aria-live="polite"></p>
     </form>
     <form id="wordpressForm" class="grid">
       <h2>WordPress 归档</h2>
-      <label><input name="enabled" type="checkbox"> 上传归档事件到当天绑定的日记</label>
+      <label><input name="enabled" type="checkbox"> 上传已确认的执行记录到今日日记</label>
       <div class="toolbar">
         <label>网站地址 <input name="site" type="url" placeholder="https://example.com/"></label>
         <button type="button" id="wordpressCertificate">添加证书例外…</button>
@@ -127,10 +196,21 @@
       <p id="wordpressStatus" role="status" aria-live="polite"></p>
       <div><button type="submit">保存 WordPress 设置</button> <button type="button" id="retryWordPress">重试待上传记录</button></div>
     </form>
+    <form id="diaryTemplatesForm" class="grid">
+      <h2>日志模板</h2>
+      <p>可用占位符：{实际开始}、{实际结束}、{任务名称}、{原定结束}、{剩余分钟}、{新增时段}。</p>
+      <label>主记录 <input name="main" maxlength="500" required></label>
+      <label>提前完成 <input name="early" maxlength="500" required></label>
+      <label>延时 <input name="extend" maxlength="500" required></label>
+      <label>重新排队 <input name="requeue" maxlength="500" required></label>
+      <pre id="diaryTemplatePreview"></pre>
+      <div><button type="submit">保存模板</button> <button type="button" id="resetDiaryTemplates">恢复默认模板</button></div>
+    </form>
   </section>
-  <section id="history" hidden>
+  <section inert id="history" hidden>
     <div class="table"><table><caption>已归档的计划事件</caption><thead><tr>
       <th scope="col">日期</th><th scope="col">时间</th><th scope="col">标题</th><th scope="col">归档原因</th><th scope="col">WordPress</th>
+      <th scope="col">事件保护</th>
     </tr></thead><tbody id="archives"></tbody></table></div>
   </section>
 </main>

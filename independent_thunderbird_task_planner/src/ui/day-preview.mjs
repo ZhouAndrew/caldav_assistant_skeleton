@@ -23,8 +23,9 @@ export function previewEntries(model, showOtherEvents) {
   for (const event of calendarEvents) {
     if (stored.has(event.key) || event.status === "CANCELLED") continue;
     const linked = links.get(JSON.stringify([event.calendarId, event.id]));
-    if (showOtherEvents || linked?.size) {
-      rows.push({ ...event, source: linked?.size === 1 ? [...linked][0] : undefined, open: event });
+    const legacyTask = tasksByKey.get(event.legacyTaskKey);
+    if (showOtherEvents || linked?.size || legacyTask) {
+      rows.push({ ...event, source: linked?.size === 1 ? [...linked][0] : legacyTask, open: event });
     }
   }
   for (const event of events) {

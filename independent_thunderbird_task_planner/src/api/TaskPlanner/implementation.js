@@ -8,7 +8,7 @@ const { ExtensionSupport } = ChromeUtils.importESModule("resource:///modules/Ext
 const { CalEvent } = ChromeUtils.importESModule("resource:///modules/CalEvent.sys.mjs");
 const { CalRelation } = ChromeUtils.importESModule("resource:///modules/CalRelation.sys.mjs");
 const { CalAlarm } = ChromeUtils.importESModule("resource:///modules/CalAlarm.sys.mjs");
-const { CalTransactionManager, CalBatchTransaction } = ChromeUtils.importESModule(
+const { CalTransactionManager, CalBatchTransaction, CalModifyTransaction, CalDeleteTransaction } = ChromeUtils.importESModule(
   "resource:///modules/CalTransactionManager.sys.mjs"
 );
 const { CalDavMultigetSyncHandler } = ChromeUtils.importESModule(
@@ -26,6 +26,81 @@ const TYPE = Ci.calICalendar;
 const html = "http://www.w3.org/1999/xhtml";
 const verificationReads = new Map();
 const pendingRefreshes = new Map();
+// Internal provider writes do not enter the UI transaction manager. Keep the
+// permission local to the exact operation, not the calendar's managed set.
+const plannerWrites = new Map();
+
+// Ignore only top-level VEVENT bookkeeping. Preserve VALARM rules,
+// ownership, SEQUENCE, recurrence and all other properties verbatim.
+function eventRevisionParts(raw) {
+  if (typeof raw !== "string") return null;
+  const body = [], reminders = [], stack = [];
+  let count = 0;
+  for (const line of raw.replace(/\r?\n[ \t]/g, "").split(/\r?\n/)) {
+    if (line.startsWith("BEGIN:")) {
+      stack.push(line.slice(6));
+      if (line === "BEGIN:VEVENT") count++;
+    } else if (line.startsWith("END:")) {
+      if (stack.pop() !== line.slice(4)) return null;
+    } else if (stack.at(-1) === "VEVENT") {
+      if (/^(DTSTAMP|LAST-MODIFIED):\d{8}T\d{6}Z$/.test(line)) continue;
+      if (/^X-MOZ-(?:LASTACK|SNOOZE-TIME(?:-\d+)?):\d{8}T\d{6}Z$/.test(line)) {
+        reminders.push(line);
+        continue;
+      }
+    }
+    body.push(line);
+  }
+  return count === 1 && !stack.length ? { body: body.join("\n"), reminders: reminders.sort().join("\n") } : null;
+}
+
+function sameRevision(left, right) {
+  if (left === right) return true;
+  const a = eventRevisionParts(left), b = eventRevisionParts(right);
+  return Boolean(a && b && a.body === b.body);
+}
+
+function pendingPlannerWrite(item) {
+  return item?.isEvent?.() && item.calendar && plannerWrites.has(key(identity(item)));
+}
+
+function requireNoPlannerWrite(...items) {
+  if (items.some(pendingPlannerWrite)) {
+    throw Components.Exception("计划事件正在同步，请稍后重试", Cr.NS_ERROR_ABORT);
+  }
+}
+
+// Only the private, validated write endpoints below can call this gateway.
+// Never temporarily remove a managed key or use an event UID as a bypass for
+// native UI transactions. The scope also holds observer echoes until verified.
+async function plannerWrite(calendar, before, after, verify) {
+  const ref = after || before;
+  const eventKey = key(identity(ref));
+  if (plannerWrites.has(eventKey)) throw Error("此计划事件正在同步，请稍后重试");
+  const action = !before ? "add" : !after ? "delete" : "modify";
+  const scope = { action, before: before?.icalString, requested: after?.icalString, notifications: [] };
+  plannerWrites.set(eventKey, scope);
+  let result, verified = false;
+  try {
+    if (action === "add") await calendar.addItem(after);
+    else if (action === "modify") await calendar.modifyItem(after, before);
+    else await calendar.deleteItem(before);
+    result = await verify();
+    verified = true;
+    return result;
+  } finally {
+    plannerWrites.delete(eventKey);
+    for (const notification of scope.notifications) {
+      const echo = verified && notification.action === action &&
+        (action === "delete" ? notification.revision === scope.before :
+          (notification.revision === scope.requested || notification.revision === result?.revision)) &&
+        (action !== "modify" || notification.previous === scope.before);
+      // Unknown revisions, unexpected operations and all failed writes must
+      // still be processed as possible external modifications.
+      if (!echo) notification.deliver();
+    }
+  }
+}
 const itemReadChangeLog = {
   QueryInterface: ChromeUtils.generateQI(["calIGenericOperationListener"]),
   onResult() {},
@@ -96,7 +171,8 @@ function calendarById(id) {
 }
 
 function identity(item) {
-  return { calendarId: item.calendar.id, id: item.id, recurrence: item.recurrenceId?.icalString ?? "" };
+  return { calendarId: item.calendar.id, id: item.id, recurrence: item.recurrenceId?.icalString ?? "",
+    recurrenceTimezone: item.recurrenceId?.timezone.tzid ?? "" };
 }
 
 function key(ref) {
@@ -154,7 +230,7 @@ function relationKey(relation) {
 }
 
 async function findLinkedEvents(id, sources) {
-  const matches = await Promise.allSettled(sources.map(calendar => calendar.getItem(id)));
+  const matches = await Promise.allSettled(sources.map(calendar => readItem(calendar, id)));
   return {
     events: matches.flatMap(match => match.status === "fulfilled" && match.value?.isEvent() ? [match.value] : []),
     complete: matches.every(match => match.status === "fulfilled"),
@@ -171,7 +247,9 @@ async function eventLinkCalendars(ids) {
 
 function taskView(item) {
   const ref = identity(item);
-  return { ...ref, key: key(ref), title: item.title || "(无标题)", status: item.status || "",
+  return { ...ref, key: key(ref), recurrenceAt: seconds(item.recurrenceId),
+    recurrenceFloating: item.recurrenceId?.timezone.isFloating ?? false,
+    title: item.title || "(无标题)", status: item.status || "",
     completed: item.isCompleted, completedAt: seconds(item.completedDate), created: seconds(item.creationDate), due: seconds(item.dueDate),
     start: seconds(item.entryDate), percent: item.percentComplete,
     eventLinks: item.getRelations().filter(relation => relation.relId &&
@@ -183,20 +261,42 @@ function taskView(item) {
 
 function eventView(item) {
   const ref = identity(item);
+  const allDay = item.startDate?.isDate ?? false;
+  const eventTime = date => allDay && date ? seconds(localDate(date.icalString + "T000000")) : seconds(date);
   const alarms = item.getAlarms()
     .filter(alarm => alarm.action === "DISPLAY" && alarm.related === Ci.calIAlarm.ALARM_RELATED_START && alarm.offset)
     .map(alarm => -alarm.offset.inSeconds).sort((a, b) => a - b);
-  return { ...ref, key: key(ref), title: item.title || "(无标题)", start: seconds(item.startDate),
-    end: seconds(item.endDate), allDay: item.startDate?.isDate ?? false, busy: item.getProperty("TRANSP") !== "TRANSPARENT",
+  return { ...ref, key: key(ref), title: item.title || "(无标题)", start: eventTime(item.startDate),
+    end: eventTime(item.endDate), allDay, busy: item.getProperty("TRANSP") !== "TRANSPARENT",
     status: item.status || "", owner: item.getProperty(OWNER) || "", note: String(item.getProperty("DESCRIPTION") || ""),
     alarms, alarmCount: item.getAlarms().length, revision: item.icalString,
     calendarName: item.calendar.name, color: item.calendar.getProperty("color") || "" };
 }
 
 async function findItem(calendar, ref) {
-  const parent = await calendar.getItem(ref.id);
+  const parent = await readItem(calendar, ref.id);
   if (!ref.recurrence) return parent;
-  return parent?.recurrenceInfo?.getOccurrenceFor(cal.createDateTime(ref.recurrence)) || null;
+  const info = parent?.recurrenceInfo;
+  if (!info) return null;
+  const matches = date => date?.icalString === ref.recurrence &&
+    (!ref.recurrenceTimezone || date.timezone.tzid === ref.recurrenceTimezone);
+  const exceptions = info.getExceptionIds().filter(matches);
+  if (exceptions.length > 1) return null;
+  if (exceptions.length === 1) {
+    const exception = info.getExceptionFor(exceptions[0]);
+    return matches(exception?.recurrenceId) ? exception : null;
+  }
+
+  const date = cal.createDateTime(ref.recurrence);
+  // Generated occurrences use the recurrence start's timezone, including its local clock time.
+  const timezone = (parent.recurrenceStartDate ?? parent.entryDate ?? parent.startDate)?.timezone;
+  const wanted = ref.recurrenceTimezone || timezone?.tzid;
+  if (wanted && date.timezone.tzid !== wanted) {
+    if (timezone?.tzid !== wanted) return null;
+    date.timezone = timezone;
+  }
+  const occurrence = info.getOccurrenceFor(date);
+  return matches(occurrence?.recurrenceId) ? occurrence : null;
 }
 
 function online(calendar) {
@@ -227,7 +327,7 @@ async function authoritative(calendar, ref, existing) {
           }
           try {
             if (provider.isCached && detail?.id) {
-              const cached = await provider.mOfflineStorage.getItem(detail.id);
+              const cached = await readItem(provider.mOfflineStorage, detail.id);
               if (cached?.icalString !== detail.icalString) {
                 await provider.mOfflineStorage.modifyItem(detail, null);
               }
@@ -248,6 +348,25 @@ async function authoritative(calendar, ref, existing) {
     else verificationReads.delete(calendarId);
   }
   return findItem(provider, ref);
+}
+
+// Native providers can leave an item stream or a getItem promise pending
+// indefinitely. A failed read must reject, never masquerade as an empty calendar.
+function calendarRead(calendar, operation, read) {
+  let timer;
+  return Promise.race([
+    Promise.resolve().then(read),
+    new Promise((_, reject) => {
+      timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+      timer.initWithCallback(() => reject(Error(
+        (calendar.name || calendar.id) + "：" + operation + "超时，请检查日历连接后重试"
+      )), 15000, Ci.nsITimer.TYPE_ONE_SHOT);
+    }),
+  ]).finally(() => timer?.cancel());
+}
+
+function readItem(calendar, id) {
+  return calendarRead(calendar, "读取项目", () => calendar.getItem(id));
 }
 
 function calendars() {
@@ -273,17 +392,29 @@ async function tasks(query) {
   filter.filterText = query.text || "";
   const results = await Promise.all(chooseCalendars(query.calendarIds ?? null)
     .filter(c => c.getProperty("capabilities.tasks.supported") !== false)
-    .map(c => cal.iterate.streamToArray(filter.getItems(c))));
+    .map(c => calendarRead(c, "读取任务", () => cal.iterate.streamToArray(filter.getItems(c)))));
   return results.flat().filter(item => item.isTodo()).map(taskView);
 }
 
 async function events(query) {
+  if (!query.to) {
+    const results = await Promise.all(chooseCalendars(query.calendarIds ?? null)
+      .filter(c => c.getProperty("capabilities.events.supported") !== false)
+      .map(c => calendarRead(c, "读取事件", () => c.getItemsAsArray(TYPE.ITEM_FILTER_TYPE_EVENT, 0, null, null))));
+    return results.flat().flatMap(item => {
+      const recurrence = item.recurrenceInfo;
+      if (!recurrence) return [item];
+      if (recurrence.isFinite) return recurrence.getOccurrences(null, null, 0);
+      const next = recurrence.getNextOccurrence(cal.dtz.now());
+      return next ? [item, next] : [item];
+    }).map(eventView);
+  }
   const start = localDate(query.from.replaceAll("-", "") + "T000000");
   const end = localDate(query.to.replaceAll("-", "") + "T000000");
   end.day++;
   const results = await Promise.all(chooseCalendars(query.calendarIds ?? null)
     .filter(c => c.getProperty("capabilities.events.supported") !== false)
-    .map(c => c.getItemsAsArray(TYPE.ITEM_FILTER_TYPE_EVENT | TYPE.ITEM_FILTER_CLASS_OCCURRENCES, 0, start, end)));
+    .map(c => calendarRead(c, "读取事件", () => c.getItemsAsArray(TYPE.ITEM_FILTER_TYPE_EVENT | TYPE.ITEM_FILTER_CLASS_OCCURRENCES, 0, start, end))));
   return results.flat().map(eventView);
 }
 
@@ -295,7 +426,7 @@ function refreshCalendar(calendar) {
       if (finished) return;
       finished = true;
       timer.cancel();
-      calendar.removeObserver(observer);
+      try { calendar.removeObserver(observer); } catch (cleanupError) { Cu.reportError(cleanupError); }
       if (error) reject(error);
       else resolve();
     };
@@ -309,7 +440,7 @@ function refreshCalendar(calendar) {
     };
     const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
     timer.initWithCallback(() => finish(Error("等待日历刷新超时")), 15000, Ci.nsITimer.TYPE_ONE_SHOT);
-    calendar.addObserver(observer);
+    try { calendar.addObserver(observer); } catch (error) { finish(error); return; }
     Promise.resolve().then(() => calendar.refresh()).catch(finish);
   }).finally(() => pendingRefreshes.delete(calendar.id));
   pendingRefreshes.set(calendar.id, refresh);
@@ -333,7 +464,7 @@ async function refreshBoundTasks(calendar, ids) {
   const provider = calendar.wrappedJSObject?.mUncachedCalendar?.wrappedJSObject;
   if (calendar.type !== "caldav" || !provider?.isCached) return;
 
-  const items = await Promise.all(ids.map(id => calendar.getItem(id)));
+  const items = await Promise.all(ids.map(id => readItem(calendar, id)));
   const paths = items.filter(item => item?.isTodo()).map(item =>
     provider.ensureDecodedPath(provider.makeUri(provider.getItemLocationPath(item)).pathQueryRef));
   if (!paths.length) return;
@@ -403,8 +534,16 @@ async function setOrder(ref, value, expected) {
   }
   if (ref.recurrence) {
     const parent = original.parentItem;
+    const recurrenceId = original.recurrenceId;
+    if (recurrenceId.timezone.isFloating && !original.isCompleted &&
+        parent.recurrenceInfo.getExceptionIds().some(date =>
+          !date.timezone.isFloating && seconds(date) === seconds(recurrenceId) &&
+          parent.recurrenceInfo.getExceptionFor(date)?.isCompleted)) {
+      throw Error("该重复任务已有已完成记录，请刷新后调整排序");
+    }
     const updated = parent.clone();
-    const occurrence = updated.recurrenceInfo.getOccurrenceFor(original.recurrenceId).clone();
+    const occurrence = original.clone();
+    occurrence.parentItem = updated;
     setInteger(occurrence, ORDER, value);
     updated.recurrenceInfo.modifyException(occurrence, true);
     await calendar.modifyItem(updated, parent);
@@ -418,17 +557,24 @@ async function setOrder(ref, value, expected) {
   return taskView(after);
 }
 
-async function writeEvent(data, expected) {
+async function writeEvent(data, expected, recoverShift = false) {
   const calendar = calendarById(data.calendarId);
   online(calendar);
   if (!cal.acl.isCalendarWritable(calendar)) throw Error("计划日历不可写");
   const existing = await authoritative(calendar, data, await findItem(calendar, data));
-  if ((existing?.icalString ?? null) !== expected ||
+  if (!sameRevision(existing?.icalString ?? null, expected) ||
       (existing && existing.getProperty(OWNER) && existing.getProperty(OWNER) !== data.owner)) {
     throw Error("计划事件发生并发修改");
   }
-  if (existing && seconds(existing.startDate) <= Math.floor(Date.now() / 1000)) {
+  if (recoverShift && (data.owner !== data.id || data.status !== "CONFIRMED" ||
+      (existing && existing.getProperty(OWNER) !== data.id))) {
+    throw Error("只能恢复已确认的顺延计划事件");
+  }
+  if (!recoverShift && existing && seconds(existing.startDate) <= Math.floor(Date.now() / 1000)) {
     throw Error("计划事件已开始，保留原事件");
+  }
+  if (!recoverShift && !existing && data.start <= Math.floor(Date.now() / 1000)) {
+    throw Error("确认的时段已开始，请重新预览");
   }
   const item = existing ? existing.clone() : new CalEvent();
   item.calendar = calendar;
@@ -438,7 +584,10 @@ async function writeEvent(data, expected) {
   item.endDate = utcDate(data.end);
   item.status = data.status || "CONFIRMED";
   item.setProperty(OWNER, data.owner);
-  item.setProperty("DESCRIPTION", NOTE);
+  const reasonLine = item.status === "CANCELLED" && data.cancellationReason
+    ? "取消原因：" + data.cancellationReason : "";
+  const description = [NOTE, reasonLine].filter(Boolean).join("\n");
+  item.setProperty("DESCRIPTION", description);
   item.setProperty("TRANSP", item.status === "CANCELLED" ? "TRANSPARENT" : "OPAQUE");
   item.clearAlarms();
   for (const lead of data.alarms) {
@@ -451,18 +600,19 @@ async function writeEvent(data, expected) {
     alarm.offset = offset;
     item.addAlarm(alarm);
   }
-  if (existing) await calendar.modifyItem(item, existing);
-  else await calendar.addItem(item);
-  const saved = await authoritative(calendar, data, await findItem(calendar, data));
-  if (!saved) throw Error("找不到写入后的计划事件");
-  const result = eventView(saved);
-  if (["id", "calendarId", "owner", "title", "start", "end", "status"]
-    .some(property => result[property] !== data[property]) ||
-      JSON.stringify(result.alarms) !== JSON.stringify(data.alarms) ||
-      saved.getAlarms().length !== data.alarms.length || !result.note.includes(NOTE)) {
-    throw Error("计划事件回读不一致");
-  }
-  return result;
+  return plannerWrite(calendar, existing, item, async () => {
+    const saved = await authoritative(calendar, data, await findItem(calendar, data));
+    if (!saved) throw Error("找不到写入后的计划事件");
+    const result = eventView(saved);
+    if (["id", "calendarId", "owner", "title", "start", "end", "status"]
+      .some(property => result[property] !== data[property]) ||
+        JSON.stringify(result.alarms) !== JSON.stringify(data.alarms) ||
+        saved.getAlarms().length !== data.alarms.length || !result.note.includes(NOTE) ||
+        (reasonLine && !result.note.split(/\r?\n/).includes(reasonLine))) {
+      throw Error("计划事件回读不一致");
+    }
+    return result;
+  });
 }
 
 async function clearEventAlarms(ref, expected) {
@@ -471,17 +621,85 @@ async function clearEventAlarms(ref, expected) {
   const existing = await authoritative(calendar, ref, await findItem(calendar, ref));
   if (!existing) return null;
   const view = eventView(existing);
-  if (view.owner !== ref.id || view.revision !== expected) throw Error("计划事件发生并发修改");
+  if (view.owner !== ref.id || !sameRevision(view.revision, expected)) throw Error("计划事件发生并发修改");
   if (view.start <= Math.floor(Date.now() / 1000) || !view.alarmCount) return view;
   if (!cal.acl.isCalendarWritable(calendar)) throw Error("计划日历不可写");
   const item = existing.clone();
   item.clearAlarms();
-  await calendar.modifyItem(item, existing);
-  const saved = await authoritative(calendar, ref, await findItem(calendar, ref));
-  if (!saved || saved.getProperty(OWNER) !== ref.id || saved.getAlarms().length) {
-    throw Error("撤销提醒后回读不一致");
+  return plannerWrite(calendar, existing, item, async () => {
+    const saved = await authoritative(calendar, ref, await findItem(calendar, ref));
+    const after = saved?.isEvent() ? eventView(saved) : null;
+    if (!after || after.alarmCount ||
+        ["key", "owner", "title", "start", "end", "status", "busy", "note"].some(field => after[field] !== view[field])) {
+      throw Error("撤销提醒后回读不一致");
+    }
+    return after;
+  });
+}
+
+async function closePlanSlot(ref, expected, cutoff, scheduledSplit = false) {
+  const calendar = calendarById(ref.calendarId);
+  online(calendar);
+  const original = await authoritative(calendar, ref, await findItem(calendar, ref));
+  if (!original) return null;
+  if (!original.isEvent() || original.getProperty(OWNER) !== ref.id || !sameRevision(original.icalString, expected.revision)) {
+    throw Error("计划事件发生并发修改");
   }
-  return eventView(saved);
+  const before = eventView(original);
+  if (scheduledSplit && (before.status !== "CONFIRMED" || cutoff <= before.start || cutoff >= before.end)) {
+    throw Error("切换时间必须在已确认时段内");
+  }
+  if (cutoff <= before.start) {
+    return plannerWrite(calendar, original, null, async () => {
+      if (await findItem(calendar, ref)) throw Error("删除后仍能读到取消的计划事件");
+      return null;
+    });
+  }
+  if (cutoff >= before.end) return before;
+  if (!scheduledSplit && cutoff > Math.floor(Date.now() / 1000)) throw Error("取消时间不能晚于当前时间");
+  const updated = original.clone();
+  updated.endDate = utcDate(cutoff);
+  if (!scheduledSplit) updated.clearAlarms();
+  return plannerWrite(calendar, original, updated, async () => {
+    const item = await authoritative(calendar, ref, await findItem(calendar, ref));
+    const after = item?.isEvent() ? eventView(item) : null;
+    if (!after || after.end !== cutoff || after.alarmCount !== (scheduledSplit ? before.alarmCount : 0) ||
+        (scheduledSplit && JSON.stringify(after.alarms) !== JSON.stringify(before.alarms)) ||
+        ["key", "owner", "title", "start", "status", "busy", "note"].some(field => after[field] !== before[field])) {
+      throw Error("缩短取消事件后的日历回读不一致");
+    }
+    return after;
+  });
+}
+
+function withoutPlannerProtection(item) {
+  const updated = item.clone();
+  updated.deleteProperty(OWNER);
+  const description = String(item.getProperty("DESCRIPTION") || "").split(/\r?\n/)
+    .filter(line => line !== NOTE).join("\n");
+  if (description) updated.setProperty("DESCRIPTION", description);
+  else updated.deleteProperty("DESCRIPTION");
+  return updated;
+}
+
+async function releaseEvent(ref) {
+  const calendar = calendarById(ref.calendarId);
+  online(calendar);
+  const original = await authoritative(calendar, ref, await findItem(calendar, ref));
+  if (!original || original.getProperty(OWNER) !== ref.id) return;
+  const updated = withoutPlannerProtection(original);
+  const description = String(updated.getProperty("DESCRIPTION") || "");
+  await plannerWrite(calendar, original, updated, async () => {
+    const saved = await authoritative(calendar, ref, await findItem(calendar, ref));
+    const before = eventView(original);
+    const after = saved?.isEvent() ? eventView(saved) : null;
+    if (!after || after.owner || after.note !== description ||
+        ["title", "start", "end", "status", "alarmCount"].some(field => before[field] !== after[field]) ||
+        JSON.stringify(before.alarms) !== JSON.stringify(after.alarms)) {
+      throw Error("解除保护后的日历回读不一致");
+    }
+    return after;
+  });
 }
 
 function field(doc, tag, text = "") {
@@ -762,6 +980,21 @@ function mayEdit(item) {
     !(item.calendar.supportsScheduling && item.calendar.getSchedulingSupport().isInvitation(item));
 }
 
+function mayDelete(item) {
+  return cal.acl.isCalendarWritable(item.calendar) && cal.acl.userCanDeleteItemsFromCalendar(item.calendar);
+}
+
+function askToRelease(win, items, action, alternative) {
+  const prompt = Services.prompt;
+  const flags = prompt.BUTTON_TITLE_IS_STRING * prompt.BUTTON_POS_0 +
+    prompt.BUTTON_TITLE_CANCEL * prompt.BUTTON_POS_1 +
+    (alternative ? prompt.BUTTON_TITLE_IS_STRING * prompt.BUTTON_POS_2 : 0) + prompt.BUTTON_POS_1_DEFAULT;
+  const names = items.map(item => "「" + (item.title || "无标题") + "」").join("、");
+  return prompt.confirmEx(win, "计划事件受保护",
+    `解除 ${names} 的保护后，任务计划将停止管理这些事件。`,
+    flags, "解除保护并" + action, null, alternative || null, null, {});
+}
+
 async function openRowPopup(win, item, options, managed) {
   const doc = win.document;
   rowPopups.get(win)?.(null);
@@ -813,6 +1046,10 @@ async function openRowPopup(win, item, options, managed) {
   const editable = !managed && mayEdit(item);
   add(popup, "open", task ? "calendar-context-open-task" : "calendar-context-open-event");
   if (managed && options.hasSource) add(popup, "source", "打开源任务", { l10n: false });
+  if (managed) {
+    add(popup, "force-edit", "解除保护并编辑", { l10n: false, disabled: !mayEdit(item) });
+    add(popup, "force-delete", "解除保护并删除", { l10n: false, disabled: !mayDelete(item) });
+  }
   if (!managed && !task) add(popup, "edit", "calendar-item-context-menu-modify-menuitem", { disabled: !editable });
   separator();
   add(popup, "cut", "calendar-context-cut", { disabled: managed || !mayCut(item) });
@@ -822,6 +1059,7 @@ async function openRowPopup(win, item, options, managed) {
     if (task) {
       separator();
       add(popup, "toggle", "calendar-task-mark-completed", { disabled: !editable, checked: item.isCompleted });
+      add(popup, "cancel-task", "取消任务", { l10n: false, disabled: !editable || item.isCompleted || item.status === "CANCELLED" });
       const progress = submenu("calendar-context-progress", { disabled: !editable });
       for (const percent of progressChoices) {
         add(progress, "progress:" + percent, "calendar-progress-level-" + percent, { checked: item.percentComplete === percent });
@@ -916,8 +1154,10 @@ async function executeRowCommand(win, ref, item, command, managed) {
   const updated = original.clone();
   const [action, value] = command.split(":");
   let properties;
-  if (action === "toggle" || (action === "progress" && progressChoices.includes(Number(value)))) {
-    const percent = action === "toggle" ? (original.isCompleted ? 0 : 100) : Number(value);
+  if (action === "complete-slot" && original.status === "CANCELLED") throw Error("任务已取消");
+  if (action === "complete-slot" && original.isCompleted) return;
+  if (action === "complete-slot" || action === "toggle" || (action === "progress" && progressChoices.includes(Number(value)))) {
+    const percent = action === "complete-slot" ? 100 : action === "toggle" ? (original.isCompleted ? 0 : 100) : Number(value);
     updated.percentComplete = percent;
     if (percent === 0 || percent === 100) updated.isCompleted = percent === 100;
     else {
@@ -925,6 +1165,10 @@ async function executeRowCommand(win, ref, item, command, managed) {
       updated.completedDate = null;
     }
     properties = task => [task.percentComplete, task.isCompleted, task.status];
+  } else if (action === "cancel-task") {
+    if (original.isCompleted) throw Error("已完成任务不能取消");
+    updated.status = "CANCELLED";
+    properties = task => [task.status];
   } else if (action === "priority" && priorityChoices.some(([priority]) => priority === Number(value))) {
     updated.priority = Number(value);
     properties = task => [task.priority];
@@ -946,6 +1190,7 @@ this.TaskPlanner = class extends ExtensionAPI {
   managed = new Set();
   subscribers = new Set();
   navigation = new Set();
+  releaseRequests = new Set();
   editors = new Set();
   windows = new Map();
   observed = new Set();
@@ -953,10 +1198,73 @@ this.TaskPlanner = class extends ExtensionAPI {
   isManaged(item) {
     if (!item) return false;
     if (typeof item.isEvent === "function") {
-      return item.isEvent() && ((item.calendar && this.managed.has(key(identity(item)))) || Boolean(item.getProperty(OWNER)) ||
-        String(item.getProperty("DESCRIPTION") || "").split(/\r?\n/).includes(NOTE));
+      return item.isEvent() && Boolean(item.calendar) && this.managed.has(key(identity(item)));
     }
-    return this.managed.has(item.key) || Boolean(item.owner) || item.note?.split(/\r?\n/).includes(NOTE);
+    return this.managed.has(item.key);
+  }
+
+  async releaseProtection(item, cleanNote) {
+    requireNoPlannerWrite(item);
+    if (!this.isManaged(item)) return;
+    const ref = identity(item);
+    for (const fire of this.releaseRequests) await fire.async(key(ref), cleanNote);
+    if (this.isManaged(item)) throw Error("无法保存解除保护，请重试");
+  }
+
+  async editProtectedEvent(win, item, open, args) {
+    if (pendingPlannerWrite(item)) return win.openEventDialogForViewing(item, null);
+    if (!mayEdit(item)) return win.openEventDialogForViewing(item, null);
+    const decision = askToRelease(win, [item], "编辑", "仅查看");
+    if (decision === 2) return win.openEventDialogForViewing(item, null);
+    if (decision !== 0) return;
+    try {
+      await this.releaseProtection(item, true);
+      const current = await findItem(item.calendar, identity(item));
+      if (!current) throw Error("事件已不存在");
+      return open(current, ...args);
+    } catch (error) {
+      Services.prompt.alert(win, "无法编辑计划事件", error.message);
+    }
+  }
+
+  async commitWithProtection(receiver, commit, transaction, args) {
+    // Even a transaction for the SAME event must not inherit internal permission.
+    // Reject it during synchronization rather than waiting on the background queue.
+    requireNoPlannerWrite(transaction.oldItem, transaction.item);
+    const locked = [...new Map([transaction.oldItem, transaction.item].filter(item => this.isManaged(item))
+      .map(item => [key(identity(item)), item])).values()];
+    if (!locked.length) return commit.apply(receiver, [transaction, ...args]);
+    const deleting = transaction instanceof CalDeleteTransaction;
+    const moving = transaction instanceof CalModifyTransaction;
+    if (locked.some(item => deleting ? !mayDelete(item) : !mayEdit(item))) {
+      throw Error("此日历没有执行该操作的权限");
+    }
+    // Thunderbird records acknowledgement/snooze as an event modification.
+    // Never transfer this exception to an edit, delete or calendar move.
+    if (moving && this.isManaged(transaction.oldItem) && this.isManaged(transaction.item) &&
+        key(identity(transaction.oldItem)) === key(identity(transaction.item)) &&
+        transaction.item.getProperty(OWNER) === transaction.item.id &&
+        transaction.oldItem.getProperty(OWNER) === transaction.item.id) {
+      const before = eventRevisionParts(transaction.oldItem.icalString);
+      const after = eventRevisionParts(transaction.item.icalString);
+      if (before && after && before.body === after.body && before.reminders !== after.reminders) {
+        return commit.apply(receiver, [transaction, ...args]);
+      }
+    }
+    const decision = askToRelease(mainWindow(), locked, deleting ? "删除" : "应用修改", "打开计划");
+    if (decision === 2) {
+      for (const fire of this.navigation) fire.async(key(identity(locked[0]))).catch(() => {});
+    }
+    if (decision !== 0) throw Components.Exception("计划事件仍受保护", Cr.NS_ERROR_ABORT);
+    await Promise.all(locked.map(item => this.releaseProtection(item, false)));
+    const cleanNew = moving && locked.some(item => item.id === transaction.item?.id);
+    const cleanOld = moving && locked.some(item => item.id === transaction.oldItem?.id);
+    if (cleanNew) transaction.item = withoutPlannerProtection(transaction.item);
+    const result = await commit.apply(receiver, [transaction, ...args]);
+    // Undo restores the previous event fields without restoring the planner marker.
+    if (cleanOld) transaction.oldItem = withoutPlannerProtection(transaction.oldItem);
+    if (deleting) transaction.item = withoutPlannerProtection(transaction.item);
+    return result;
   }
 
   emit(change) {
@@ -965,16 +1273,22 @@ this.TaskPlanner = class extends ExtensionAPI {
 
   calendarObserver = {
     QueryInterface: ChromeUtils.generateQI(["calIObserver"]),
-    onStartBatch() {}, onEndBatch() {}, onError() {}, onPropertyChanged() {}, onPropertyDeleting() {},
+    onStartBatch() {}, onEndBatch() {}, onError() {},
+    onPropertyChanged: (calendar, name) => {
+      if (["disabled", "capabilities.events.supported"].includes(name)) this.emit({ kind: "load" });
+    },
+    onPropertyDeleting: (calendar, name) => {
+      if (["disabled", "capabilities.events.supported"].includes(name)) this.emit({ kind: "load" });
+    },
     onLoad: calendar => {
       if (!verificationReads.has(calendar?.id)) this.emit({ kind: "load" });
     },
-    onAddItem: item => this.changed(item),
+    onAddItem: item => this.changed(item, "add"),
     onModifyItem: (item, previous) => {
-      this.changed(item);
+      this.changed(item, "modify", previous);
       if (previous?.isTodo() && key(identity(previous)) !== key(identity(item))) this.changed(previous);
     },
-    onDeleteItem: item => this.changed(item),
+    onDeleteItem: item => this.changed(item, "delete"),
   };
 
   managerObserver = {
@@ -988,10 +1302,21 @@ this.TaskPlanner = class extends ExtensionAPI {
     onCalendarDeleting() {},
   };
 
-  changed(item) {
+  changed(item, action, previous) {
     const ref = identity(item);
-    this.emit({ kind: item.isTodo() ? "task" : "event", key: key(ref),
-      ...(item.isTodo() ? { task: ref } : {}) });
+    const lifecycle = value => ({ status: value.status || "", completed: value.isCompleted,
+      completedAt: seconds(value.completedDate), percent: value.percentComplete });
+    const change = { kind: item.isTodo() ? "task" : "event", key: key(ref),
+      ...(item.isTodo() ? { task: ref } : {}),
+      ...(item.isTodo() && action === "modify" && previous?.isTodo() && key(identity(previous)) === key(ref)
+        ? { taskLifecycle: { previous: lifecycle(previous), current: lifecycle(item) } } : {}) };
+    const scope = item.isEvent() && plannerWrites.get(change.key);
+    if (scope) {
+      scope.notifications.push({ action, revision: item.icalString, previous: previous?.icalString,
+        deliver: () => this.emit(change) });
+    } else {
+      this.emit(change);
+    }
   }
 
   observeCalendar(calendar) {
@@ -1043,7 +1368,7 @@ this.TaskPlanner = class extends ExtensionAPI {
       const original = win.modifyEventWithDialog;
       const extension = this;
       const wrapper = function (item, ...args) {
-        if (extension.isManaged(item)) return win.openEventDialogForViewing(item, null);
+        if (extension.isManaged(item) || pendingPlannerWrite(item)) return extension.editProtectedEvent(win, item, original.bind(this), args);
         return original.apply(this, [item, ...args]);
       };
       win.modifyEventWithDialog = wrapper;
@@ -1094,16 +1419,8 @@ this.TaskPlanner = class extends ExtensionAPI {
     this.transactionGuards = [CalTransactionManager.prototype, CalBatchTransaction.prototype].map(prototype => {
       const commit = prototype.commit;
       const extension = this;
-      const wrapper = async function (transaction, ...args) {
-        const locked = [transaction.item, transaction.oldItem].find(item => extension.isManaged(item));
-        if (locked) {
-          if (locked.calendar && Services.prompt.confirm(mainWindow(), "计划事件 · 只读",
-              "此事件由任务计划插件管理。是否打开对应计划？")) {
-            for (const fire of extension.navigation) fire.async(key(identity(locked))).catch(() => {});
-          }
-          throw Components.Exception("计划事件为只读", Cr.NS_ERROR_ABORT);
-        }
-        return commit.apply(this, [transaction, ...args]);
+      const wrapper = function (transaction, ...args) {
+        return extension.commitWithProtection(this, commit, transaction, args);
       };
       prototype.commit = wrapper;
       return () => { if (prototype.commit === wrapper) prototype.commit = commit; };
@@ -1131,6 +1448,7 @@ this.TaskPlanner = class extends ExtensionAPI {
     return { TaskPlanner: {
       activate: async () => this.activate(),
       calendars: async () => calendars().map(c => ({
+        supportsEvents: c.getProperty("capabilities.events.supported") !== false,
         id: c.id, name: c.name, color: c.getProperty("color") || "", writable: cal.acl.isCalendarWritable(c) &&
           cal.acl.userCanAddItemsToCalendar(c) && c.getProperty("capabilities.events.supported") !== false,
       })),
@@ -1155,10 +1473,11 @@ this.TaskPlanner = class extends ExtensionAPI {
         return { day: today, values, timeZone: cal.dtz.defaultTimezone.tzid };
       },
       tasks, events, eventLinkCalendars, refreshEventCalendars, refreshTaskSources,
-      getTask: async ref => {
+      getTask: async (ref, verify) => {
         const calendar = calendarById(ref.calendarId);
         if (calendar.getProperty("disabled")) throw Error("源任务日历暂不可用");
-        const item = await findItem(calendar, ref);
+        let item = await findItem(calendar, ref);
+        if (verify) item = await authoritative(calendar, ref, item);
         if (!item) online(calendar);
         return item?.isTodo() ? taskView(item) : null;
       },
@@ -1166,7 +1485,7 @@ this.TaskPlanner = class extends ExtensionAPI {
       rowMenu: async (ref, options) => {
         const item = await findItem(calendarById(ref.calendarId), ref);
         if (!item) throw Error("找不到此任务或事件");
-        return openRowPopup(mainWindow(), item, options, this.isManaged(item));
+        return openRowPopup(mainWindow(), item, options, this.isManaged(item) || pendingPlannerWrite(item));
       },
       rowMenuCommand: async (ref, command) => {
         const win = mainWindow();
@@ -1188,13 +1507,31 @@ this.TaskPlanner = class extends ExtensionAPI {
         }
         const item = await findItem(calendarById(ref.calendarId), ref);
         if (!item) throw Error("找不到此任务或事件");
-        await executeRowCommand(win, ref, item, command, this.isManaged(item));
+        if (command !== "open" && command !== "copy") requireNoPlannerWrite(item);
+        if (command === "force-edit" || command === "force-delete") {
+          const deleting = command === "force-delete";
+          if (this.isManaged(item)) {
+            if (deleting ? !mayDelete(item) : !mayEdit(item)) throw Error("此日历没有执行该操作的权限");
+            if (askToRelease(win, [item], deleting ? "删除" : "编辑") !== 0) return;
+            await this.releaseProtection(item, true);
+          }
+          const current = await findItem(item.calendar, ref);
+          if (!current) throw Error("事件已不存在");
+          if (deleting) {
+            if (!mayDelete(current)) throw Error("此日历没有删除权限");
+            online(current.calendar);
+            win.calendarViewController.deleteOccurrences([current], false, false);
+            return;
+          }
+          return executeRowCommand(win, ref, current, "edit", false);
+        }
+        await executeRowCommand(win, ref, item, command, this.isManaged(item) || pendingPlannerWrite(item));
       },
       openItem: async ref => {
         const item = await findItem(calendarById(ref.calendarId), ref);
         if (!item) throw Error("找不到此任务或事件");
         const win = mainWindow();
-        if (this.isManaged(item)) win.openEventDialogForViewing(item, null);
+        if (this.isManaged(item) || pendingPlannerWrite(item)) win.openEventDialogForViewing(item, null);
         else win.modifyEventWithDialog(item, false);
       },
       getWordPressLogin: async () => {
@@ -1204,6 +1541,7 @@ this.TaskPlanner = class extends ExtensionAPI {
       setWordPressLogin: saveWordPressLogin,
       addWordPressCertificateException,
       setManaged: async keys => { this.managed = new Set(keys); },
+      releaseEvent,
       getEvent: async (ref, verify) => {
         const calendar = calendarById(ref.calendarId);
         if (verify) online(calendar);
@@ -1212,20 +1550,24 @@ this.TaskPlanner = class extends ExtensionAPI {
         return item?.isEvent() ? eventView(item) : null;
       },
       writeEvent,
+      closePlanSlot,
       clearEventAlarms,
       calendarOffline: async id => Services.io.offline && cal.manager.getCalendarById(id)?.type === "caldav",
       deleteEvent: async (ref, expected) => {
         const calendar = calendarById(ref.calendarId);
         online(calendar);
         const item = await authoritative(calendar, ref, await findItem(calendar, ref));
-        if (!item || item.icalString !== expected.revision || item.getProperty(OWNER) !== expected.owner) {
+        if (!item || !sameRevision(item.icalString, expected.revision) || item.getProperty(OWNER) !== expected.owner) {
           throw Error("计划事件发生并发修改");
         }
         if (seconds(item.startDate) <= Math.floor(Date.now() / 1000)) throw Error("计划事件已开始，保留原事件");
-        await calendar.deleteItem(item);
-        if (await calendar.getItem(ref.id)) throw Error("删除后仍能读到计划事件");
+        await plannerWrite(calendar, item, null, async () => {
+          if (await readItem(calendar, ref.id)) throw Error("删除后仍能读到计划事件");
+          return null;
+        });
       },
       onChanged: event("onChanged", this.subscribers),
+      onReleaseProtection: event("onReleaseProtection", this.releaseRequests),
       onOpenPlan: event("onOpenPlan", this.navigation),
     } };
   }

@@ -104,6 +104,11 @@
             "additionalProperties": {
               "type": "any"
             }
+          },
+          {
+            "name": "verify",
+            "type": "boolean",
+            "optional": true
           }
         ]
       },
@@ -194,6 +199,14 @@
         ]
       },
       {
+        "name": "releaseEvent",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "identity", "type": "object", "additionalProperties": { "type": "any" } }
+        ]
+      },
+      {
         "name": "getEvent",
         "type": "function",
         "async": true,
@@ -226,7 +239,19 @@
           {
             "name": "expected",
             "type": "any"
-          }
+          },
+          { "name": "recoverShift", "type": "boolean", "optional": true }
+        ]
+      },
+      {
+        "name": "closePlanSlot",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "identity", "type": "object", "additionalProperties": { "type": "any" } },
+          { "name": "expected", "type": "object", "additionalProperties": { "type": "any" } },
+          { "name": "cutoff", "type": "integer" },
+          { "name": "scheduledSplit", "type": "boolean", "optional": true }
         ]
       },
       {
@@ -267,6 +292,14 @@
       }
     ],
     "events": [
+      {
+        "name": "onReleaseProtection",
+        "type": "function",
+        "parameters": [
+          { "name": "key", "type": "string" },
+          { "name": "cleanNote", "type": "boolean" }
+        ]
+      },
       {
         "name": "onChanged",
         "type": "function",

@@ -6,6 +6,16 @@ h2 { font-size: 1.15rem; }
 nav, .toolbar, #filter, #orderForm, .window { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
 nav { border-bottom: 1px solid color-mix(in srgb, CanvasText 30%, Canvas); padding-bottom: .5rem; }
 nav [aria-current] { font-weight: 700; border-bottom: 2px solid AccentColor; }
+#showAttention { margin-inline-start: auto; font-weight: 700; }
+.attention-card {
+  margin-block: .65rem;
+  padding: .65rem .8rem;
+  border-inline-start: .2rem solid AccentColor;
+  background: color-mix(in srgb, AccentColor 8%, Canvas);
+}
+.attention-card p { margin: .35rem 0; }
+.attention-card p:empty { margin: 0; }
+.attention-card input { width: 5rem; }
 button, input, select { font: inherit; padding: .28rem .45rem; color: inherit; }
 button:not(:disabled) { cursor: pointer; }
 :focus-visible { outline: 2px solid AccentColor; outline-offset: 1px; }
@@ -15,6 +25,10 @@ label { display: inline-flex; align-items: center; gap: .3rem; }
 .grid label { flex-wrap: wrap; }
 .window { margin-bottom: .4rem; }
 .table { overflow: auto; margin: .85rem 0; }
+#planReview { box-sizing: border-box; width: min(46rem, calc(100% - 2rem)); max-height: 90vh; }
+#planReview .table { max-height: 52vh; }
+#planReview td { white-space: pre-line; }
+#planReview::backdrop { background: rgb(0 0 0 / .55); }
 table { width: 100%; border-collapse: collapse; }
 caption { text-align: start; font-weight: 700; padding: .35rem 0; }
 th, td { text-align: start; padding: .38rem .55rem; border-bottom: 1px solid color-mix(in srgb, CanvasText 18%, Canvas); }
@@ -24,9 +38,41 @@ tbody tr[aria-selected="true"] { background: Highlight; color: HighlightText; }
 tbody tr[tabindex] { cursor: default; }
 .calendar-color { display: inline-block; width: .68em; height: .68em; border-radius: 50%; margin-right: .4em; background: var(--calendar-color); }
 .error { color: light-dark(#a82020, #ffb5ad); }
+.settings-actions {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: .65rem;
+  background: Canvas;
+  border-block-end: 1px solid color-mix(in srgb, CanvasText 30%, Canvas);
+}
+#savePlanSettings {
+  background: AccentColor;
+  border: 1px solid AccentColor;
+  color: AccentColorText;
+  font-weight: 700;
+}
+#savePlanSettings:disabled { opacity: .65; }
+#unsavedSettings, #planGuidance {
+  margin-block: .6rem;
+  padding: .5rem;
+  border-inline-start: .25rem solid AccentColor;
+  background: color-mix(in srgb, AccentColor 12%, Canvas);
+}
 [hidden] { display: none !important; }
 
 #tasks input:disabled { pointer-events: none; }
+#tasks td:first-child { white-space: nowrap; }
+.task-drag-grip {
+  display: inline-block;
+  padding-inline: 0.25em 0.45em;
+  cursor: grab;
+  user-select: none;
+}
+.task-drag-grip::before { content: "⠿"; }
+.task-drag-grip:active { cursor: grabbing; }
+#tasks .task-dragging { opacity: 0.65; }
+#tasks [data-swap-target] > td { background: Highlight; color: HighlightText; }
 
 #dayPreview {
   --preview-border: color-mix(in srgb, CanvasText 24%, Canvas);
@@ -40,15 +86,39 @@ tbody tr[tabindex] { cursor: default; }
 .preview-toolbar time { font-size: .85rem; }
 #previewEmpty, #previewLinkNotice { margin: 0; padding: .45rem .65rem; border-top: 1px solid var(--preview-border); }
 .preview-scroll {
-  overflow: auto;
-  height: clamp(13rem, 32vh, 22rem);
+  box-sizing: border-box;
+  overflow: hidden auto;
+  scrollbar-gutter: stable;
+  min-height: 144px;
+  height: var(--preview-height, clamp(16rem, 43vh, 26rem));
+  max-height: max(144px, 85vh);
+  overflow-anchor: none;
+  overscroll-behavior: contain;
   border-top: 1px solid var(--preview-border);
 }
+.preview-scroll[data-expanded] { height: max(144px, 85vh); }
+.preview-resize {
+  display: grid;
+  place-items: center;
+  height: 20px;
+  border-top: 1px solid var(--preview-border);
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+.preview-resize::before {
+  content: "";
+  width: 32px;
+  height: 4px;
+  border-block: 1px solid var(--preview-border);
+}
+.preview-resize:hover::before, .preview-resize:focus-visible::before { border-color: AccentColor; }
 .preview-grid, .preview-all-day { display: grid; grid-template-columns: var(--preview-gutter) minmax(0, 1fr); }
 .preview-all-day { border-top: 1px solid var(--preview-border); align-items: start; }
 .preview-all-day > span { padding: .35rem; font-size: .8rem; text-align: end; }
 #previewAllDayEvents { display: flex; flex-wrap: wrap; gap: 2px; padding: 2px; border-inline-start: 1px solid var(--preview-border); }
 #previewHours > div { box-sizing: border-box; height: var(--hour-height); font-size: .8rem; padding: .12rem .4rem; text-align: end; }
+#previewHours small { display: block; }
 .preview-events {
   position: relative;
   overflow: hidden;
@@ -72,6 +142,7 @@ tbody tr[tabindex] { cursor: default; }
 }
 .preview-events > .preview-event { position: absolute; box-sizing: border-box; }
 .preview-event > span:first-child { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.preview-event-time { margin-inline-start: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .preview-event[aria-pressed="true"] { background: Highlight; color: HighlightText; border-color: HighlightText; }
 .preview-event:focus-visible { z-index: 1; outline-offset: -2px; }
 .preview-event.preview-unwritten {
@@ -80,3 +151,10 @@ tbody tr[tabindex] { cursor: default; }
   color: CanvasText;
 }
 .preview-now { border-top: 1px solid AccentColor; pointer-events: none; position: absolute; inset-inline: 0; }
+
+#orderNotice {
+  position: sticky; top: 0; z-index: 20; padding: .65rem;
+  background: Canvas; border-bottom: 2px solid AccentColor;
+}
+#orderProgress { vertical-align: middle; margin-inline-end: .5rem; }
+.table[inert], #filter[inert], .toolbar[inert] { opacity: .62; }
