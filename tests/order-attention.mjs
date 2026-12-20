@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {davAdapter} from './integration/dav-adapter.mjs';
 import {normalizeSettings,baseFilter} from '../src/application/settings.mjs';
 
 const day = '2026-12-13';
 const endDay = '2026-12-19';
 const t = (hhmm, date=day) => Date.parse(date+'T'+hhmm+':00Z')/1000;
 let counter=0;
-async function fixture({time=t('11:10'), split=false, filtered=false, failOpen=false, unbound=false, sourceCompleted=false}={}) {
+async function fixture({time=t('11:10'), split=false, filtered=false, failOpen=false, unbound=false, sourceCompleted=false, realDAV=false}={}) {
   const originalNow = Date.now;
   Date.now = () => time*1000;
   const settings=normalizeSettings({target:'plan',policy:split?'split':'defer',windows:[
@@ -40,8 +41,16 @@ async function fixture({time=t('11:10'), split=false, filtered=false, failOpen=f
     add('anki-e','anki',t('14:00'),t('14:30'));
     add('bio-e','bio',t('14:30'),t('14:45'));
   }
+  const dav=realDAV?davAdapter():null;
+  if(dav){
+    for(const task of tasks)Object.assign(task,await dav.task(task));
+    for(const [id,event] of events){
+      const persisted=await dav.event(event);
+      events.set(id,persisted);planner.bindings[id].last=persisted;
+    }
+  }
   let listener,changedListener,created=0,activated=0,failed=0,tabExists=false,focused=0;
-  let hidden=new Set(), writes=[], messages=[], badge='', failId, failStore=false, failSource=false, failNative=false, nativeDelay=0;
+  let hidden=new Set(), writes=[], messages=[], badge='', failId, failStore=false, failSource=false, failNative=false, nativeDelay=0, failVerify=false;
   const hook={addListener(){}};
   const timerIds = new Map();
   const realSetTimeout=globalThis.setTimeout, realClearTimeout=globalThis.clearTimeout;
@@ -63,31 +72,32 @@ async function fixture({time=t('11:10'), split=false, filtered=false, failOpen=f
         refreshTaskSources:async()=>[],calendarOffline:async()=>false,
         clock:async(date,times)=>({day:new Date(time*1000).toISOString().slice(0,10),timeZone:'UTC',values:times.map(x=>x==='24:00'?t('00:00',date||day)+86400:t(x,date||day))}),
         calendars:async()=>[{id:'plan',name:'Plan',writable:true,supportsEvents:true}],
-        tasks:async query=>tasks.filter(x=>query.mode==='all'||!hidden.has(x.key)).map(x=>({...x})),
-        events:async()=>[...events.values()],
-        getTask:async ref=>{if(failSource)throw Error("simulated source failure");const task=tasks.find(x=>x.id===ref.id);return task&&{...task};},
+        tasks:async query=>{const selected=tasks.filter(x=>query.mode==='all'||!hidden.has(x.key));return dav?(await Promise.all(selected.map(x=>dav.readTask(x)))).filter(Boolean):selected.map(x=>({...x}));},
+        events:async()=>dav?(await Promise.all([...events.values()].map(x=>dav.readEvent(x)))).filter(Boolean):[...events.values()],
+        getTask:async (ref,verify)=>{if(failVerify&&verify)throw Error("simulated verification failure");if(failSource)throw Error("simulated source failure");const task=tasks.find(x=>x.id===ref.id);return task&&(dav?await dav.readTask(task):{...task});},
         setOrder:async(ref,value,expected)=>{const task=tasks.find(x=>x.id===ref.id);assert.equal(task.order,expected);task.order=value;return {...task};},
-        getEvent:async ref=>events.get(ref.id),
+        getEvent:async ref=>{const value=events.get(ref.id);return value&& (dav?await dav.readEvent(value):value);},
         writeEvent:async(value,revision)=>{
           if (failId===value.id) {failId=undefined;throw Error("simulated write failure");}
           const before=events.get(value.id);
           assert.equal(before?.revision??null,revision);
           assert.ok(!before||before.start>time,'historical or running slot was changed');
-          const after={...value,key:JSON.stringify(['plan',value.id,'']),revision:crypto.randomUUID(),alarmCount:value.alarms.length,note:'【计划事件 · 只读】'};
+          let after={...value,key:JSON.stringify(['plan',value.id,'']),revision:crypto.randomUUID(),alarmCount:value.alarms.length,note:'【计划事件 · 只读】'};
+          if(dav)after=await dav.event(after,revision);
           events.set(value.id,after);writes.push(after);return after;
         },
         rowMenuCommand:async(ref,cmd)=>{
           if(failNative)throw Error("simulated native command failure");
           time+=nativeDelay;
           const task=tasks.find(x=>x.id===ref.id);
-          if(cmd==='cancel-task'){task.status='CANCELLED';return;}
-          assert.equal(cmd,'complete-slot');task.completed=true;task.completedAt=time;task.status='COMPLETED';
+          if(cmd==='cancel-task'){task.status='CANCELLED';if(dav)Object.assign(task,await dav.task(task,task.revision));return;}
+          assert.equal(cmd,'complete-slot');task.completed=true;task.completedAt=time;task.status='COMPLETED';if(dav)Object.assign(task,await dav.task(task,task.revision));
         },
         closePlanSlot:async(ref,before,cutoff)=>{
           assert.equal(events.get(ref.id).revision,before.revision);
-          if(cutoff<=before.start){events.delete(ref.id);writes.push({id:ref.id,deleted:true});return null;}
-          const after={...before,end:cutoff,revision:crypto.randomUUID(),alarms:[],alarmCount:0};
-          events.set(ref.id,after);writes.push(after);return after;
+          if(cutoff<=before.start){if(dav)await dav.deleteEvent(ref.id,before.revision);events.delete(ref.id);writes.push({id:ref.id,deleted:true});return null;}
+          let after={...before,end:cutoff,revision:crypto.randomUUID(),alarms:[],alarmCount:0};
+          if(dav)after=await dav.event(after,before.revision);events.set(ref.id,after);writes.push(after);return after;
         }
       }
     };
@@ -97,7 +107,7 @@ async function fixture({time=t('11:10'), split=false, filtered=false, failOpen=f
   const send=async(action,data={})=>listener({type:'planner',action,...data},{url:'moz-extension://test/ui/index.html'});
   const checked=async(action,data={})=>{const result=await send(action,data);assert.equal(result.error,undefined,JSON.stringify(result));return result;};
   await install();
-  return {planner,tasks,events,writes,messages,hidden,checked,send,install,notify(change){changedListener(change);},failWrite(id){failId=id;},failStorage(){failStore=true;},failSource(value){failSource=value;},failNative(value){failNative=value;},nativeDelay(value){nativeDelay=value;},advance(value){time=value;},close(){tabExists=false;},counts(){return {created,activated,failed,badge,focused};},
+  return {dav,planner,tasks,events,writes,messages,hidden,checked,send,install,notify(change){changedListener(change);},failWrite(id){failId=id;},failStorage(){failStore=true;},failSource(value){failSource=value;},failNative(value){failNative=value;},failVerify(value){failVerify=value;},nativeDelay(value){nativeDelay=value;},advance(value){time=value;},close(){tabExists=false;},counts(){return {created,activated,failed,badge,focused};},
     fireEndTimer(ms){const pair=[...timerIds].find(([,timer])=>timer.ms===ms);assert.ok(pair,'end timer was registered'); const [id,timer]=pair;clearTimeout(id);timer.fn();},
     dispose(){for(const id of timerIds.keys())realClearTimeout(id);globalThis.setTimeout=realSetTimeout;globalThis.clearTimeout=realClearTimeout;Date.now=originalNow;}};
 }
@@ -441,5 +451,80 @@ test('legacy confirmed diary is preserved without execution metadata',async()=>{
     await f.checked('slotDecision',{id:'math-e',choice:'complete'});
     assert.equal(archive.diaryText,'legacy diary');assert.equal(archive.diaryRevision,9);
     assert.equal(archive.actualStart,t('11:20'));assert.equal(archive.actualDuration,1800);
+  }finally{f.dispose();}
+});
+
+test('elapsed-slot completion does not commit a decision before authoritative task verification',async()=>{
+  const f=await fixture({time:t('11:25')});
+  try{
+    await f.checked('startWork',{id:'math-e'});
+    f.advance(t('11:51'));await f.checked('retryPlan');
+    f.failVerify(true);
+    assert.match((await f.send('slotDecision',{id:'math-e',choice:'complete'})).error,/verification failure/);
+    assert.equal(f.planner.slotDecisions['math-e'],undefined);
+    assert.equal(f.planner.currentWorkId,'math');
+    assert.equal(f.planner.history['math-e'].diaryDecision,undefined);
+    f.failVerify(false);await f.checked('retryPlan');
+    assert.equal(f.planner.currentWorkId,null);
+  }finally{f.dispose();}
+});
+test('failed storage of elapsed-slot requeue rolls back its decision and timer together',async()=>{
+  const f=await fixture({time:t('11:25')});
+  try{
+    await f.checked('startWork',{id:'math-e'});
+    f.advance(t('11:51'));await f.checked('retryPlan');
+    f.failStorage();
+    assert.match((await f.send('slotDecision',{id:'math-e',choice:'requeue',seconds:600})).error,/storage failure/);
+    assert.equal(f.planner.slotDecisions['math-e'],undefined);
+    assert.equal(f.planner.continuations.math,undefined);
+    assert.equal(f.planner.currentWorkId,'math');
+    assert.equal(f.planner.workRecords['math-e'].sessions[0].end,null);
+    await f.checked('slotDecision',{id:'math-e',choice:'requeue',seconds:600});
+    assert.equal(f.planner.currentWorkId,null);
+    assert.equal(f.planner.continuations.math.seconds,600);
+  }finally{f.dispose();}
+});
+
+test('real Radicale: no preview write; shelving, explicit start and completion round trip', {skip:!process.env.PLANNER_TEST_DAV},async()=>{
+  const f=await fixture({unbound:true,realDAV:true});
+  try{
+    const count=f.dav.count();
+    let draft=await f.checked('reviewPlan');
+    assert.equal(f.dav.count(),count);
+    await f.checked('discardReview',{token:draft.token});
+    const task=f.tasks[1];
+    await f.checked('setShelved',{identity:task,value:true});
+    assert.equal((await f.dav.readTask(task)).status,'NEEDS-ACTION');
+    const canceled=await f.dav.readEvent(f.events.get('anki-e'));
+    assert.equal(canceled.status,'CANCELLED');assert.equal(canceled.alarmCount,0);
+    draft=await f.checked('reviewPlan');assert.ok(draft.shelved.some(x=>x.key==='anki'));
+    const before=f.dav.count();
+    await f.checked('setShelved',{identity:task,value:false});
+    assert.equal(f.dav.count(),before);
+    draft=await f.checked('reviewPlan');assert.equal(f.dav.count(),before);
+    await f.checked('confirmPlan',{token:draft.token});assert.ok(f.dav.count()>before);
+    f.advance(t('11:25'));await f.checked('retryPlan');
+    assert.equal(f.planner.currentWorkId,null);
+    await f.checked('startWork',{id:'math-e'});assert.equal(f.planner.currentWorkId,'math');
+    f.advance(t('11:29'));await f.checked('completeWork',{id:'math-e'});
+    assert.equal((await f.dav.readTask(f.tasks[0])).status,'COMPLETED');
+    assert.equal(f.planner.currentWorkId,null);
+    assert.equal(f.planner.workRecords['math-e'].sessions[0].end,t('11:29'));
+    assert.equal(f.planner.history['math-e'].actualDuration,240);
+    // A stale conditional update cannot overwrite the provider's new revision.
+    const actual=await f.dav.request('tasks','math','GET');
+    const wrong=await f.dav.request('tasks','math','PUT',actual.text,{'If-Match':'"stale"','Content-Type':'text/calendar'});
+    assert.equal((await f.dav.readTask(f.tasks[0])).status,'COMPLETED');
+    assert.equal(wrong.status,412);
+    // External real-provider status changes are seen without changing VTODO
+    // status during shelving and never implicitly start a timer.
+    const extra=f.tasks.find(x=>x.key==='new');
+    await f.checked('setShelved',{identity:extra,value:true});
+    assert.ok(f.planner.shelved.new);
+    const latest=await f.dav.readTask(extra);
+    await f.dav.task({...latest,status:'IN-PROCESS'},latest.revision);
+    await f.checked('retryPlan');
+    assert.equal(f.planner.shelved.new,undefined);
+    assert.equal(f.planner.currentWorkId,null);
   }finally{f.dispose();}
 });

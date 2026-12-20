@@ -75,7 +75,7 @@ function run(operation) {
   return result;
 }
 async function executionWrite(change) {
-  const keys = ["shelved", "workRecords", "startDismissed", "currentWorkId", "history"];
+  const keys = ["shelved", "workRecords", "startDismissed", "currentWorkId", "history", "slotDecisions", "continuations"];
   const previous = Object.fromEntries(keys.map(key => [key, structuredClone(state[key])]));
   try {
     const changed = change();
@@ -1158,10 +1158,11 @@ browser.runtime.onMessage.addListener((message, sender) => {
         }
         if (message.choice === "scheduled") {
           if (!decision.remainingBooked) throw Error("原续做时段已变更，请刷新后重试");
-          if (currentWork(state)?.id === decision.id) await executionWrite(() => stopWork(state, now(), "scheduled"));
-          state.slotDecisions[decision.id] = { action: "scheduled" };
-          confirmDiary(state.history[decision.id], { action: "scheduled" }, timeZone);
-          await persist();
+          await executionWrite(() => {
+            if (currentWork(state)?.id === decision.id) stopWork(state, now(), "scheduled");
+            state.slotDecisions[decision.id] = { action: "scheduled" };
+            confirmDiary(state.history[decision.id], { action: "scheduled" }, timeZone);
+          });
           scheduleUpdate();
           return { planError: "" };
         }
@@ -1170,37 +1171,39 @@ browser.runtime.onMessage.addListener((message, sender) => {
         }
         if (message.choice === "unqueue") {
           if (decision.bookedSeconds !== 0) throw Error("已有续排时段，请刷新后核对");
-          delete state.slotDecisions[decision.id];
-          delete state.continuations[decision.key];
-          await persist();
+          await executionWrite(() => {
+            delete state.slotDecisions[decision.id];
+            delete state.continuations[decision.key];
+          });
           scheduleUpdate();
           return { planError: "" };
         }
         if (message.choice === "complete") {
           await api.rowMenuCommand(binding.taskRef, "complete-slot");
-          state.slotDecisions[decision.id] = { action: "complete" };
-          delete state.continuations[decision.key];
-          const completed = await api.getTask(binding.taskRef);
-          const archive = state.history[decision.id];
+          const completed = await api.getTask(binding.taskRef, true);
           if (!completed?.completed) throw Error("任务完成状态回读失败");
           await executionWrite(() => {
+            state.slotDecisions[decision.id] = { action: "complete" };
+            delete state.continuations[decision.key];
             delete state.shelved[decision.key];
-            if (state.currentWorkId === decision.key) stopWork(state, now(), "complete");
+            const work = currentWork(state);
+            const verifiedEnd = Number.isSafeInteger(completed.completedAt) && completed.completedAt <= now()
+              && (!work || completed.completedAt >= work.startedAt) ? completed.completedAt : time;
+            if (work?.key === decision.key) stopWork(state, verifiedEnd, "complete");
+            if (!state.history[decision.id] && decision.early) {
+              const { start, end, title } = binding.last;
+              state.history[decision.id] = { archiveId: decision.id, id: decision.id, calendarId: binding.calendarId,
+                day: binding.day, taskRef: binding.taskRef, taskKey: binding.taskKey, status: "CONFIRMED",
+                title, start, end, archivedAt: time, reason: "源任务已提前完成" };
+            }
+            const savedArchive = state.history[decision.id];
+            if (savedArchive) {
+              savedArchive.completedAt = completed.completedAt ?? now();
+              savedArchive.completionOrigin = completed.completedAt ? "task" : "observed";
+              const earlyEnd = decision.early && savedArchive.completedAt < savedArchive.end ? savedArchive.completedAt : undefined;
+              confirmDiary(savedArchive, { action: "complete", earlyEnd }, timeZone);
+            }
           });
-          if (!archive && decision.early) {
-            const { start, end, title } = binding.last;
-            state.history[decision.id] = { archiveId: decision.id, id: decision.id, calendarId: binding.calendarId,
-              day: binding.day, taskRef: binding.taskRef, taskKey: binding.taskKey, status: "CONFIRMED",
-              title, start, end, archivedAt: time, reason: "源任务已提前完成" };
-          }
-          const savedArchive = state.history[decision.id];
-          if (savedArchive) {
-            savedArchive.completedAt = completed.completedAt ?? now();
-            savedArchive.completionOrigin = completed.completedAt ? "task" : "observed";
-            const earlyEnd = decision.early && savedArchive.completedAt < savedArchive.end ? savedArchive.completedAt : undefined;
-            confirmDiary(savedArchive, { action: "complete", earlyEnd }, timeZone);
-          }
-          await persist();
         } else {
           const seconds = message.seconds;
           if (!positive(seconds) || !Number.isSafeInteger(time + seconds)) throw Error("请输入有效的剩余时间");
@@ -1208,11 +1211,12 @@ browser.runtime.onMessage.addListener((message, sender) => {
             throw Error("延时需要先预览并明确确认开始、结束时间");
           } else if (message.choice === "requeue") {
             if (!input.tasks.some(task => task.key === decision.key)) throw Error("源任务不在当前计划筛选内，请先调整计划筛选");
-            if (currentWork(state)?.id === decision.id) await executionWrite(() => stopWork(state, now(), "requeue"));
-            state.slotDecisions[decision.id] = { action: "requeue" };
-            state.continuations[decision.key] = { seconds, after: decision.end, anchor: decision.id };
-            confirmDiary(state.history[decision.id], { action: "requeue", seconds }, timeZone);
-            await persist();
+            await executionWrite(() => {
+              if (currentWork(state)?.id === decision.id) stopWork(state, now(), "requeue");
+              state.slotDecisions[decision.id] = { action: "requeue" };
+              state.continuations[decision.key] = { seconds, after: decision.end, anchor: decision.id };
+              confirmDiary(state.history[decision.id], { action: "requeue", seconds }, timeZone);
+            });
             scheduleUpdate();
             return { planError: "" };
           } else throw Error("未知操作");
